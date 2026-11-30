@@ -277,8 +277,11 @@ func classify(_ rawErr: String, lastPP: String?) -> Failure {
 func friendlyError(_ err: String, _ f: Failure? = nil) -> String {
     let e = err.lowercased()
     let checks: [(String, String)] = [
-        ("private video", L("זה סרטון פרטי", "This video is private")),
-        ("in your country", L("הסרטון חסום במדינה שלך", "This video is blocked in your country")),
+        ("private video", L("זה סרטון פרטי. אם שיתפו אותו איתך, התחבר דרך הדפדפן ונסה שוב.", "This video is private. If it was shared with you, sign in through your browser and try again.")),
+        ("members-only", L("הסרטון לחברי ערוץ בלבד. התחבר דרך הדפדפן עם חשבון שחבר בערוץ.", "This video is for channel members only. Sign in through your browser with a member account.")),
+        ("join this channel", L("הסרטון לחברי ערוץ בלבד. התחבר דרך הדפדפן עם חשבון שחבר בערוץ.", "This video is for channel members only. Sign in through your browser with a member account.")),
+        ("confirm your age", L("לסרטון יש הגבלת גיל. התחבר דרך הדפדפן ונסה שוב.", "This video is age-restricted. Sign in through your browser and try again.")),
+        ("in your country", L("הסרטון חסום במדינה שלך. אפשר לנסות דרך VPN או פרוקסי (במסך מתקדם).", "This video is blocked in your country. You can try a VPN or a proxy (in Advanced).")),
         ("copyright", L("הסרטון הוסר בגלל זכויות יוצרים", "The video was removed over a copyright claim")),
         ("has been terminated", L("הערוץ שהעלה את הסרטון נסגר", "The channel that uploaded this video was closed")),
         ("drm", L("הסרטון מוגן מפני העתקה (DRM) ואי אפשר להוריד אותו", "This video is copy-protected (DRM) and can't be downloaded")),
@@ -290,22 +293,23 @@ func friendlyError(_ err: String, _ f: Failure? = nil) -> String {
         ("unsupported url", L("האתר או הקישור לא נתמכים", "This site or link is not supported")),
         ("is not a valid url", L("הקישור לא תקין", "The link is not valid")),
         ("certificate_verify_failed", L("בעיית אבטחה בחיבור. VPN, אנטי-וירוס או רשת ארגונית מפריעים לחיבור המאובטח.", "Secure connection problem. A VPN, antivirus or office network is interfering.")),
-        ("requested format is not available", L("האיכות שביקשת לא זמינה לסרטון הזה כרגע", "The requested quality isn't available for this video right now")),
-        ("http error 403", L("יוטיוב חסם את ההורדה (שגיאה 403)", "YouTube blocked the download (error 403)")),
+        ("requested format is not available", L("האיכות שביקשת לא זמינה לסרטון הזה כרגע. נסה רזולוציה או קודק אחרים.", "The requested quality isn't available for this video right now. Try another resolution or codec.")),
+        ("http error 403", L("יוטיוב חסם את ההורדה (שגיאה 403). בדרך כלל עדכון של yt-dlp פותר את זה: הגדרות ← בדוק עדכונים.", "YouTube blocked the download (error 403). A yt-dlp update usually fixes this: Settings → Check for updates.")),
+        ("no space left", L("אין מספיק מקום בדיסק. פנה מקום ולחץ על נסה שוב.", "Not enough disk space. Free some space and press Try again.")),
     ]
     for (needle, text) in checks where e.contains(needle) { return text }
     switch f ?? classify(err, lastPP: nil) {
-    case .offline: return L("אין חיבור לאינטרנט", "No internet connection")
+    case .offline: return L("אין חיבור לאינטרנט. כשהחיבור יחזור, לחץ על נסה שוב.", "No internet connection. Press Try again once you're back online.")
     case .network: return L("החיבור נפל שוב ושוב. בדוק את הרשת ונסה שוב.", "The connection kept dropping. Check your network and try again.")
     case .rateLimited: return L("יוטיוב מגביל כרגע הורדות מהרשת שלך. נסה שוב בעוד כמה דקות.", "YouTube is limiting downloads from your network right now. Try again in a few minutes.")
-    case .botCheck: return L("יוטיוב חושד שזו הורדה אוטומטית וחוסם אותה", "YouTube suspects an automated download and is blocking it")
-    case .auth: return L("הסרטון דורש התחברות ליוטיוב", "This video requires signing in to YouTube")
-    case .cookies: return L("לא הצלחתי לקרוא את החשבון מהדפדפן", "Couldn't read the account from the browser")
-    case .diskFull: return L("אין מספיק מקום בדיסק", "Not enough disk space")
+    case .botCheck: return L("יוטיוב חושד שזו הורדה אוטומטית וחוסם אותה. התחבר דרך הדפדפן, או נסה שוב מאוחר יותר.", "YouTube suspects an automated download and is blocking it. Sign in through your browser, or try again later.")
+    case .auth: return L("הסרטון דורש התחברות ליוטיוב. בחר דפדפן שמחובר ליוטיוב ונסה שוב.", "This video requires signing in to YouTube. Pick a browser that's signed in to YouTube and try again.")
+    case .cookies: return L("לא הצלחתי לקרוא את החשבון מהדפדפן. נסה דפדפן אחר, או אשר את הגישה כש-macOS שואל.", "Couldn't read the account from the browser. Try another browser, or allow access when macOS asks.")
+    case .diskFull: return L("אין מספיק מקום בדיסק. פנה מקום ולחץ על נסה שוב.", "Not enough disk space. Free some space and press Try again.")
     case .nameTooLong: return L("שם הקובץ ארוך מדי", "The file name is too long")
-    case .folder: return L("אי אפשר לכתוב לתיקיית ההורדות", "Can't write to the downloads folder")
-    case .convert: return L("ההמרה ל-H.264 נכשלה", "Converting to H.264 failed")
-    case .embed, .postprocess: return L("העיבוד הסופי של הקובץ נכשל", "Finishing the file failed")
+    case .folder: return L("אי אפשר לכתוב לתיקיית ההורדות. בחר תיקייה אחרת.", "Can't write to the downloads folder. Choose another folder.")
+    case .convert: return L("ההמרה ל-H.264 נכשלה. נסה VP9 או AV1, או 1080p ומטה (בלי המרה).", "Converting to H.264 failed. Try VP9 or AV1, or 1080p and below (no conversion).")
+    case .embed, .postprocess: return L("העיבוד הסופי של הקובץ נכשל. נסה לכבות \"הטמע פרטים ותמונת עטיפה\" בהגדרות.", "Finishing the file failed. Try turning off \"Embed details and cover art\" in Settings.")
     case .unavailable, .extraction: break
     }
     let lines = err.split(separator: "\n").map(String.init)
@@ -1140,6 +1144,7 @@ final class Job: ObservableObject, Identifiable {
     var qualityUncertain = false
     var nameSuffix = ""
     var dupCount = 0
+    @Published var errorLine = ""   // yt-dlp's own last error, shown small under a failure
     var ffDone = false          // the ffmpeg step already ran for this file
     var log: [String] = []
 
@@ -1336,7 +1341,7 @@ final class AppModel: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
-        outputDir = d.string(forKey: "outputDir") ?? (NSHomeDirectory() + "/Downloads/Converted Output")
+        outputDir = d.string(forKey: "outputDir") ?? AppModel.defaultFolder
         cookiesBrowser = d.string(forKey: "cookiesBrowser") ?? ""
         autoUpdate = d.object(forKey: "autoUpdate") as? Bool ?? true
         let lang = ProcessInfo.processInfo.environment["YTD_LANG"] ?? d.string(forKey: "language") ?? "system"
@@ -1497,7 +1502,8 @@ final class AppModel: ObservableObject {
 
     /// Enter works as soon as there's a link: if info is still loading, the download starts when it arrives.
     var canDownload: Bool {
-        missing.isEmpty && rangesValid && fetchError == nil && (info != nil || fetching || downloadsPlaylist)
+        missing.isEmpty && rangesValid && fetchError == nil
+            && (info != nil || fetching || downloadsPlaylist || (link == nil && !url.trimmed.isEmpty))
     }
 
     // MARK: launch
@@ -1646,7 +1652,7 @@ final class AppModel: ObservableObject {
             for (i, delay) in [3.0, 11.0, 20.0, 45.0].enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                     let main = NSApp.windows.first(where: { $0.isVisible && $0.frame.height > 200 && $0.sheetParent == nil })
-                    for (w, suffix) in [(main, ""), (main?.attachedSheet, "s")] {
+                    for (w, suffix) in [(main, ""), (main?.attachedSheet, "s"), (NSApp.modalWindow, "m")] {
                         guard let v = w?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
                         v.cacheDisplay(in: v.bounds, to: rep)
                         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(prefix)\(i)\(suffix).png"))
@@ -1891,10 +1897,7 @@ final class AppModel: ObservableObject {
         wholePlaylist = false
         guard let u = link else {
             fetching = false
-            if !url.trimmed.isEmpty {
-                fetchError = L("זה לא נראה כמו קישור", "That doesn't look like a link")
-            }
-            return
+            return      // not a link (yet): say so only if Download is pressed
         }
         fetching = true
         fetchTask = Task {
@@ -2067,7 +2070,12 @@ final class AppModel: ObservableObject {
     }
 
     func startDownload() {
+        if link == nil {
+            if !url.trimmed.isEmpty { fetchError = L("זה לא נראה כמו קישור", "That doesn't look like a link") }
+            return
+        }
         guard canDownload else { return }
+        if firstDownloadFolderNotice() { return }
         rememberCommands()
         if downloadsPlaylist, let pl = playlist {
             pendingDownload = false
@@ -2364,6 +2372,11 @@ final class AppModel: ObservableObject {
     private func handle(_ line: String, _ job: Job, isErr: Bool) {
         guard job.isActive else { return }
         job.lastActivity = Date()
+        if isErr, line.hasPrefix("ERROR:") {
+            var e = String(line.dropFirst(6)).trimmed
+            if let r = e.range(of: #"^\[[^\]]+\] [^:]+: "#, options: .regularExpression) { e.removeSubrange(r) }
+            job.errorLine = e
+        }
         if line.hasPrefix("PROG|") {
             let p = line.split(separator: "|", omittingEmptySubsequences: false).map { String($0).trimmed }
             guard p.count >= 4 else { return }
@@ -2666,6 +2679,7 @@ final class AppModel: ObservableObject {
     private func run(_ job: Job) async {
         job.state = .running
         job.ffDone = false
+        job.errorLine = ""
         job.progress = nil
         job.warning = false
         job.alreadyExisted = false
@@ -3047,6 +3061,40 @@ final class AppModel: ObservableObject {
     func openOutputFolder() {
         try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: outputDir))
+    }
+
+    static let defaultFolder = NSHomeDirectory() + "/Downloads/YTD"
+
+    private var folderNoticeDone = false
+
+    /// The first download: say where files go, and offer another folder right there.
+    /// true = the notice is up; the download starts once it's answered.
+    private func firstDownloadFolderNotice() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["YTD_SNAPSHOT"] != nil && env["YTD_FOLDERNOTICE"] == nil { return false }    // test runs never stop for it
+        guard !folderNoticeDone, !UserDefaults.standard.bool(forKey: "folderNoticeShown"),
+              let window = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil && $0.frame.height > 200 })
+        else { return false }
+        folderNoticeDone = true
+        save("folderNoticeShown", true)
+        let alert = NSAlert()
+        let path = (outputDir as NSString).abbreviatingWithTildeInPath
+        if outputDir == AppModel.defaultFolder {
+            alert.messageText = L("ההורדות נשמרות בתיקייה YTD שבתוך \"הורדות\"", "Downloads are saved in a YTD folder inside Downloads")
+        } else {
+            alert.messageText = L("ההורדות נשמרות ב-\u{2066}\(path)\u{2069}", "Downloads are saved in \(path)")
+        }
+        alert.informativeText = L("אפשר לבחור תיקייה אחרת עכשיו, או בכל זמן בהגדרות.", "You can choose another folder now, or anytime in Settings.")
+        alert.addButton(withTitle: L("המשך", "Continue"))
+        alert.addButton(withTitle: L("בחר תיקייה אחרת…", "Choose another folder…"))
+        alert.beginSheetModal(for: window) { response in
+            MainActor.assumeIsolated {
+                guard let m = AppModel.shared else { return }
+                if response == .alertSecondButtonReturn { m.chooseOutputFolder() }
+                m.startDownload()
+            }
+        }
+        return true
     }
 
     func chooseOutputFolder() {
@@ -3618,6 +3666,15 @@ struct JobRow: View {
                         .lineLimit(3)
                 }
                 .font(.callout)
+                if job.state == .failed, !job.errorLine.isEmpty, !job.detail.contains(job.errorLine.prefix(40)) {
+                    Text(job.errorLine)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .help(job.errorLine)
+                }
             }
             Spacer(minLength: 8)
             actions
