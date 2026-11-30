@@ -5,6 +5,9 @@ import SwiftUI
 import AppKit
 import UserNotifications
 import Network
+import SQLite3
+import CommonCrypto
+import Security
 
 // MARK: - External tools
 
@@ -567,6 +570,284 @@ var installedBrowsers: [(id: String, name: String)] {
         dirs.contains { FileManager.default.fileExists(atPath: "\($0)/\(apps[b.id] ?? b.name).app") }
     }
     return found.isEmpty ? browsers : found
+}
+
+// MARK: - Signing in: only YouTube's cookies, only from the profile the user picked
+//
+// yt-dlp's own --cookies-from-browser decrypts every cookie in the browser (bank, mail, everything) and asks
+// macOS to let its Python read the browser's key. Instead, YTD reads just the youtube.com / google.com cookies
+// of one profile, writes them to a private temporary file for a single yt-dlp run, and deletes it right after.
+
+struct BrowserProfile: Identifiable, Hashable {
+    let id: String          // Chromium: the profile folder ("Default", "Profile 2"); Firefox: the profile's full path
+    let name: String
+}
+
+/// Chromium-based browsers: where their data lives, and the Keychain item that holds their cookie key.
+let chromiumBrowsers: [String: (dir: String, service: String, account: String)] = [
+    "chrome": ("Google/Chrome", "Chrome Safe Storage", "Chrome"),
+    "brave": ("BraveSoftware/Brave-Browser", "Brave Safe Storage", "Brave"),
+    "edge": ("Microsoft Edge", "Microsoft Edge Safe Storage", "Microsoft Edge"),
+    "arc": ("Arc/User Data", "Arc Safe Storage", "Arc"),
+]
+
+private var supportDir: String { NSHomeDirectory() + "/Library/Application Support/" }
+
+private func chromiumRoot(_ browser: String) -> String? {
+    if let r = ProcessInfo.processInfo.environment["YTD_CHROMEROOT"], browser == "chrome" { return r }   // test hook
+    return chromiumBrowsers[browser].map { supportDir + $0.dir }
+}
+
+func browserProfiles(_ browser: String) -> [BrowserProfile] {
+    let fm = FileManager.default
+    if let root = chromiumRoot(browser) {
+        var list: [BrowserProfile] = []
+        if let data = fm.contents(atPath: root + "/Local State"),
+           let js = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let cache = (js["profile"] as? [String: Any])?["info_cache"] as? [String: [String: Any]] {
+            list = cache.compactMap { dir, v in
+                guard fm.fileExists(atPath: "\(root)/\(dir)/Cookies") else { return nil }
+                let account = (v["user_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                return BrowserProfile(id: dir, name: [v["name"] as? String ?? dir, account].compactMap { $0 }.joined(separator: " · "))
+            }
+        } else if fm.fileExists(atPath: root + "/Default/Cookies") {
+            list = [BrowserProfile(id: "Default", name: "Default")]
+        }
+        return list.sorted { ($0.id == "Default" ? 0 : 1, $0.name) < ($1.id == "Default" ? 0 : 1, $1.name) }
+    }
+    if browser == "firefox" {
+        let root = supportDir + "Firefox/"
+        guard let ini = try? String(contentsOfFile: root + "profiles.ini", encoding: .utf8) else { return [] }
+        var list: [BrowserProfile] = []
+        var inUse: String?
+        var name: String?, path: String?, relative = true
+        func flush() {
+            if let p = path {
+                let full = relative ? root + p : p
+                if fm.fileExists(atPath: full + "/cookies.sqlite") { list.append(BrowserProfile(id: full, name: name ?? p)) }
+            }
+            name = nil; path = nil; relative = true
+        }
+        for raw in ini.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { flush(); continue }
+            let kv = line.split(separator: "=", maxSplits: 1).map(String.init)
+            guard kv.count == 2 else { continue }
+            switch kv[0] {
+            case "Name": name = kv[1]
+            case "Path": path = kv[1]
+            case "IsRelative": relative = kv[1] == "1"
+            case "Default" where kv[1].contains("/"): inUse = root + kv[1]      // [Install…] Default= the profile Firefox opens
+            default: break
+            }
+        }
+        flush()
+        return list.sorted { ($0.id == inUse ? 0 : 1, $0.name) < ($1.id == inUse ? 0 : 1, $1.name) }
+    }
+    return []
+}
+
+struct BrowserCookie {
+    var host, name, value, path: String
+    var expires: Int64          // unix seconds, 0 = until the browser closes
+    var secure, httpOnly: Bool
+}
+
+enum CookieReadError: Error {
+    case noProfile, noDatabase, keychain(OSStatus), decrypt, database(String)
+
+    var message: String {
+        switch self {
+        case .noProfile: return L("לא נמצא פרופיל בדפדפן", "No browser profile found")
+        case .noDatabase: return L("לא נמצאו עוגיות בפרופיל", "No cookies found in the profile")
+        case .keychain(let s) where s == errSecUserCanceled || s == errSecAuthFailed:
+            return L("לא אושרה גישה למפתח של הדפדפן ב-Keychain", "Access to the browser's key in Keychain wasn't allowed")
+        case .keychain: return L("המפתח של הדפדפן לא נמצא ב-Keychain", "The browser's key wasn't found in Keychain")
+        case .decrypt: return L("לא הצלחתי לפענח את העוגיות", "Couldn't decrypt the cookies")
+        case .database(let e): return L("לא הצלחתי לקרוא את מסד העוגיות: \(e)", "Couldn't read the cookie database: \(e)")
+        }
+    }
+}
+
+private func isYouTubeHost(_ h: String) -> Bool {
+    let host = h.hasPrefix(".") ? String(h.dropFirst()) : h
+    return ["youtube.com", "google.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+}
+
+/// Copies a browser's database (it's locked while the browser runs) into a private folder.
+private func privateCopy(of db: String, extras: [String]) throws -> (file: String, dir: URL) {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("YTD-db-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let name = (db as NSString).lastPathComponent
+    for suffix in [""] + extras where fm.fileExists(atPath: db + suffix) {
+        try fm.copyItem(atPath: db + suffix, toPath: dir.appendingPathComponent(name + suffix).path)
+    }
+    return (dir.appendingPathComponent(name).path, dir)
+}
+
+/// Runs one query; each row is handed over column by column.
+private func sqliteRows(_ path: String, _ sql: String, _ row: (OpaquePointer) -> Void) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        defer { sqlite3_close(db) }
+        throw CookieReadError.database(String(cString: sqlite3_errmsg(db)))
+    }
+    defer { sqlite3_close(db) }
+    var st: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK, let st else {
+        throw CookieReadError.database(String(cString: sqlite3_errmsg(db)))
+    }
+    defer { sqlite3_finalize(st) }
+    while sqlite3_step(st) == SQLITE_ROW { row(st) }
+}
+
+private func text(_ st: OpaquePointer, _ i: Int32) -> String {
+    sqlite3_column_text(st, i).map { String(cString: $0) } ?? ""
+}
+
+private func blob(_ st: OpaquePointer, _ i: Int32) -> Data {
+    guard let p = sqlite3_column_blob(st, i) else { return Data() }
+    return Data(bytes: p, count: Int(sqlite3_column_bytes(st, i)))
+}
+
+/// The Chromium cookie key, read from Keychain once per app session (macOS asks the user the first time).
+private let keyLock = NSLock()
+private var chromiumKeys: [String: Data] = [:]
+
+private func chromiumKey(_ browser: String) throws -> Data {
+    keyLock.lock(); defer { keyLock.unlock() }
+    if let k = chromiumKeys[browser] { return k }
+    var password: Data
+    if let test = ProcessInfo.processInfo.environment["YTD_CHROMEPASS"], browser == "chrome" {
+        password = Data(test.utf8)
+    } else {
+        guard let kc = chromiumBrowsers[browser] else { throw CookieReadError.noProfile }
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: kc.service,
+                                kSecAttrAccount as String: kc.account, kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: AnyObject?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess, let d = out as? Data else { throw CookieReadError.keychain(status) }
+        password = d
+    }
+    var key = Data(count: kCCKeySizeAES128)
+    let salt = Data("saltysalt".utf8)
+    let rc = key.withUnsafeMutableBytes { k in
+        password.withUnsafeBytes { p in
+            salt.withUnsafeBytes { s in
+                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), p.baseAddress?.assumingMemoryBound(to: Int8.self), password.count,
+                                     s.baseAddress?.assumingMemoryBound(to: UInt8.self), salt.count,
+                                     CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1003,
+                                     k.baseAddress?.assumingMemoryBound(to: UInt8.self), kCCKeySizeAES128)
+            }
+        }
+    }
+    guard rc == kCCSuccess else { throw CookieReadError.decrypt }
+    chromiumKeys[browser] = key
+    return key
+}
+
+private func chromiumDecrypt(_ enc: Data, key: Data, dbVersion: Int) -> String? {
+    guard enc.count > 3, enc.prefix(3) == Data("v10".utf8) else { return String(data: enc, encoding: .utf8) }
+    let body = enc.dropFirst(3)
+    let iv = Data(repeating: 0x20, count: kCCBlockSizeAES128)
+    var out = Data(count: body.count + kCCBlockSizeAES128)
+    var moved = 0
+    let outCount = out.count
+    let rc = out.withUnsafeMutableBytes { o in
+        body.withUnsafeBytes { b in
+            key.withUnsafeBytes { k in
+                iv.withUnsafeBytes { v in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
+                            k.baseAddress, key.count, v.baseAddress, b.baseAddress, body.count,
+                            o.baseAddress, outCount, &moved)
+                }
+            }
+        }
+    }
+    guard rc == kCCSuccess else { return nil }
+    var plain = out.prefix(moved)
+    if dbVersion >= 24 { plain = plain.dropFirst(32) }      // newer Chrome puts a hash of the domain first
+    return String(data: plain, encoding: .utf8)
+}
+
+/// The YouTube and Google cookies of one browser profile. Nothing else is read or decrypted.
+func youTubeCookies(browser: String, profile: String) throws -> [BrowserCookie] {
+    let fm = FileManager.default
+    if let root = chromiumRoot(browser) {
+        let db = "\(root)/\(profile)/Cookies"
+        guard fm.fileExists(atPath: db) else { throw CookieReadError.noDatabase }
+        let copy = try privateCopy(of: db, extras: ["-journal", "-wal"])
+        defer { try? fm.removeItem(at: copy.dir) }
+        var version = 0
+        try? sqliteRows(copy.file, "SELECT value FROM meta WHERE key = 'version'") { version = Int(text($0, 0)) ?? 0 }
+        // only rows for these two sites ever leave the database (the LIKE is a pre-filter, checked exactly below)
+        let sql = "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies "
+            + "WHERE host_key LIKE '%youtube.com' OR host_key LIKE '%google.com'"
+        var rows: [(String, String, String, Data, String, Int64, Bool, Bool)] = []
+        try sqliteRows(copy.file, sql) { st in
+            rows.append((text(st, 0), text(st, 1), text(st, 2), blob(st, 3), text(st, 4),
+                         sqlite3_column_int64(st, 5), sqlite3_column_int(st, 6) != 0, sqlite3_column_int(st, 7) != 0))
+        }
+        let wanted = rows.filter { isYouTubeHost($0.0) }
+        guard !wanted.isEmpty else { return [] }
+        let key = try chromiumKey(browser)
+        var failed = 0
+        let cookies: [BrowserCookie] = wanted.compactMap { r in
+            let value: String
+            if !r.2.isEmpty { value = r.2 }
+            else if let v = chromiumDecrypt(r.3, key: key, dbVersion: version) { value = v }
+            else { failed += 1; return nil }
+            // Chrome counts microseconds from 1601
+            let expires = r.5 > 0 ? max(0, r.5 / 1_000_000 - 11_644_473_600) : 0
+            return BrowserCookie(host: r.0, name: r.1, value: value, path: r.4, expires: expires, secure: r.6, httpOnly: r.7)
+        }
+        if cookies.isEmpty && failed > 0 { throw CookieReadError.decrypt }
+        return cookies
+    }
+    if browser == "firefox" {
+        let db = profile + "/cookies.sqlite"
+        guard fm.fileExists(atPath: db) else { throw CookieReadError.noDatabase }
+        let copy = try privateCopy(of: db, extras: ["-wal", "-shm"])
+        defer { try? fm.removeItem(at: copy.dir) }
+        let sql = "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies "
+            + "WHERE (host LIKE '%youtube.com' OR host LIKE '%google.com') AND originAttributes NOT LIKE '%userContextId=%'"
+        var cookies: [BrowserCookie] = []
+        try sqliteRows(copy.file, sql) { st in
+            var exp = sqlite3_column_int64(st, 4)
+            if exp > 100_000_000_000 { exp /= 1000 }        // newer Firefox stores milliseconds
+            cookies.append(BrowserCookie(host: text(st, 0), name: text(st, 1), value: text(st, 2), path: text(st, 3),
+                                         expires: exp, secure: sqlite3_column_int(st, 5) != 0, httpOnly: sqlite3_column_int(st, 6) != 0))
+        }
+        return cookies.filter { isYouTubeHost($0.host) }
+    }
+    throw CookieReadError.noProfile
+}
+
+/// Where the one-run cookie files live: a folder only this user can open, emptied after every run.
+let cookieTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("YTD-cookies", isDirectory: true)
+
+/// Writes the cookies in the format yt-dlp reads, readable only by this user.
+func writeCookieFile(_ cookies: [BrowserCookie]) throws -> URL {
+    let fm = FileManager.default
+    try fm.createDirectory(at: cookieTempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let url = cookieTempDir.appendingPathComponent(UUID().uuidString + ".txt")
+    var s = "# Netscape HTTP Cookie File\n"
+    for c in cookies where !c.name.contains(where: { $0 == "\t" || $0.isNewline }) && !c.value.contains(where: { $0 == "\t" || $0.isNewline }) {
+        let host = c.host
+        s += [(c.httpOnly ? "#HttpOnly_" : "") + host, host.hasPrefix(".") ? "TRUE" : "FALSE", c.path.isEmpty ? "/" : c.path,
+              c.secure ? "TRUE" : "FALSE", String(c.expires), c.name, c.value].joined(separator: "\t") + "\n"
+    }
+    guard fm.createFile(atPath: url.path, contents: Data(s.utf8), attributes: [.posixPermissions: 0o600]) else {
+        throw CookieReadError.database("can't write the temporary file")
+    }
+    return url
+}
+
+/// Removes leftovers (for example after a crash).
+func clearCookieFiles() {
+    try? FileManager.default.removeItem(at: cookieTempDir)
 }
 
 // MARK: - Advanced: extra yt-dlp parameters and an ffmpeg step after the download
@@ -1324,6 +1605,10 @@ final class AppModel: ObservableObject {
     // settings
     @Published var outputDir: String { didSet { save("outputDir", outputDir) } }
     @Published var cookiesBrowser: String { didSet { save("cookiesBrowser", cookiesBrowser) } }
+    /// Which profile to sign in with, per browser.
+    @Published var cookiesProfiles: [String: String] = [:] { didSet { save("cookiesProfiles", cookiesProfiles) } }
+    /// Why the last attempt to read the browser account failed (nil = it worked or wasn't tried).
+    @Published var cookieProblem: String?
     @Published var autoUpdate: Bool { didSet { save("autoUpdate", autoUpdate) } }
     /// "system", "he" or "en"
     @Published var language: String {
@@ -1343,6 +1628,7 @@ final class AppModel: ObservableObject {
         let d = UserDefaults.standard
         outputDir = d.string(forKey: "outputDir") ?? AppModel.defaultFolder
         cookiesBrowser = d.string(forKey: "cookiesBrowser") ?? ""
+        cookiesProfiles = d.dictionary(forKey: "cookiesProfiles") as? [String: String] ?? [:]
         autoUpdate = d.object(forKey: "autoUpdate") as? Bool ?? true
         let lang = ProcessInfo.processInfo.environment["YTD_LANG"] ?? d.string(forKey: "language") ?? "system"
         language = lang
@@ -1492,7 +1778,37 @@ final class AppModel: ObservableObject {
         return hs.sorted(by: >)
     }
 
-    var cookieArgs: [String] { cookiesBrowser.isEmpty ? [] : ["--cookies-from-browser", cookiesBrowser] }
+    /// The profile used for signing in: the one picked, or the browser's main one.
+    var cookiesProfile: String {
+        let list = browserProfiles(cookiesBrowser)
+        if let p = cookiesProfiles[cookiesBrowser], list.contains(where: { $0.id == p }) { return p }
+        return list.first?.id ?? ""
+    }
+
+    var cookiesProfileBinding: Binding<String> {
+        Binding(get: { self.cookiesProfile }, set: { self.cookiesProfiles[self.cookiesBrowser] = $0 })
+    }
+
+    /// Arguments that sign yt-dlp in for one run, plus the temporary file to delete after it.
+    func cookieArgs() async -> (args: [String], file: URL?, error: String?) {
+        let browser = cookiesBrowser
+        guard !browser.isEmpty else { return ([], nil, nil) }
+        // Safari keeps its cookies in a protected file only yt-dlp knows how to read (needs Full Disk Access)
+        if browser == "safari" { return (["--cookies-from-browser", "safari"], nil, nil) }
+        let profile = cookiesProfile
+        let result: Result<URL, Error> = await Task.detached {
+            Result { try writeCookieFile(try youTubeCookies(browser: browser, profile: profile)) }
+        }.value
+        switch result {
+        case .success(let url):
+            cookieProblem = nil
+            return (["--cookies", url.path], url, nil)
+        case .failure(let e):
+            let msg = (e as? CookieReadError)?.message ?? e.localizedDescription
+            cookieProblem = msg
+            return ([], nil, msg)
+        }
+    }
     var hasActive: Bool { jobs.contains { $0.isActive || $0.state == .queued } }
 
     /// The user chose (or the link only allows) downloading the whole playlist.
@@ -1509,6 +1825,7 @@ final class AppModel: ObservableObject {
     // MARK: launch
 
     func onLaunch() {
+        clearCookieFiles()
         loadHistory()
         checkTools()
         if let arg = CommandLine.arguments.dropFirst().first(where: looksLikeURL) { url = arg }
@@ -1531,6 +1848,26 @@ final class AppModel: ObservableObject {
             if let v = env["YTD_CODEC"].flatMap(VideoCodec.init(rawValue:)) { codec = v }
             if let v = env["YTD_RES"].flatMap({ Int($0) }) { maxHeight = v }
             if let v = env["YTD_COOKIES"] { cookiesBrowser = v }
+            if let v = env["YTD_COOKIEPROFILE"] { cookiesProfiles[cookiesBrowser] = v }
+            if let b = env["YTD_COOKIETEST"] {        // reads the account and reports counts only, never values
+                Task {
+                    var out = "COOKIETEST \(b)\n"
+                    for p in browserProfiles(b) { out += "  PROFILE \(p.id) | \(p.name)\n" }
+                    let profile = env["YTD_COOKIEPROFILE"] ?? browserProfiles(b).first?.id ?? ""
+                    do {
+                        let cs = try youTubeCookies(browser: b, profile: profile)
+                        let url = try writeCookieFile(cs)
+                        let perm = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
+                        out += "  OK \(cs.count) cookies, hosts=\(Set(cs.map(\.host)).sorted()), file perms=\(String(perm?.intValue ?? 0, radix: 8))\n"
+                        if env["YTD_COOKIEVALUES"] != nil { out += cs.map { "  C \($0.host) \($0.name)=\($0.value) exp=\($0.expires)" }.joined(separator: "\n") + "\n" }
+                        if let keep = env["YTD_COOKIEKEEP"] { try? FileManager.default.copyItem(at: url, to: URL(fileURLWithPath: keep)) }
+                        try? FileManager.default.removeItem(at: url)
+                    } catch {
+                        out += "  FAIL \((error as? CookieReadError)?.message ?? "\(error)")\n"
+                    }
+                    FileHandle.standardError.write(out.data(using: .utf8)!)
+                }
+            }
             if let v = env["YTD_OUT"] { outputDir = v }
             if let v = env["YTD_ADVTEXT"] { advText = v }
             if let v = env["YTD_URLTEXT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared?.url = v } }
@@ -1921,7 +2258,14 @@ final class AppModel: ObservableObject {
         guard let yt = Tools.find("yt-dlp") else { return (nil, "yt-dlp missing", false) }
         var args = ["--ignore-config", playlist ? "--yes-playlist" : "--no-playlist", "--flat-playlist", "-J",
                     "--no-warnings", "--socket-timeout", "20"]
-        if useCookies { args += cookieArgs }
+        var cookieFile: URL?
+        defer { if let f = cookieFile { try? FileManager.default.removeItem(at: f) } }
+        if useCookies {
+            let c = await cookieArgs()
+            if let e = c.error { return (nil, "ERROR: could not read the cookies database: \(e)", false) }
+            args += c.args
+            cookieFile = c.file
+        }
         if clientStep == 1 { args += ["--extractor-args", "youtube:player_client=web_embedded"] }
         let timedOut = Flag()
         let box = ProcBox()
@@ -2014,7 +2358,10 @@ final class AppModel: ObservableObject {
         fetching = false
         pendingDownload = false
         fetchCanRetry = f != .unavailable
-        if (f == .auth || f == .botCheck) && cookiesBrowser.isEmpty {
+        if (f == .auth || f == .botCheck), !cookiesBrowser.isEmpty, let problem = cookieProblem {
+            fetchNeedsLogin = true
+            fetchError = L("הסרטון דורש התחברות, אבל לא הצלחתי לקרוא את החשבון: \(problem)", "This video needs a sign-in, but the account couldn't be read: \(problem)")
+        } else if (f == .auth || f == .botCheck) && cookiesBrowser.isEmpty {
             fetchNeedsLogin = true
             fetchError = f == .auth
                 ? L("הסרטון הזה דורש התחברות ליוטיוב (הגבלת גיל, חברי ערוץ או סרטון פרטי).", "This video needs a YouTube sign-in (age-restricted, members-only or private).")
@@ -2290,7 +2637,7 @@ final class AppModel: ObservableObject {
 
     private func cookiesActive(_ job: Job) -> Bool { !cookiesBrowser.isEmpty && !job.fix.noCookies }
 
-    private func buildArgs(_ job: Job, attempt: Int) -> [String] {
+    private func buildArgs(_ job: Job, attempt: Int, cookies: [String] = []) -> [String] {
         var dir = outputDir.replacingOccurrences(of: "%", with: "%%")
         if let f = job.folder { dir += "/" + f.replacingOccurrences(of: "%", with: "%%") }
         let num = job.index.map { String(format: "%02d - ", $0) } ?? ""
@@ -2308,7 +2655,7 @@ final class AppModel: ObservableObject {
         if let ff = Tools.find("ffmpeg") { a += ["--ffmpeg-location", ff] }
         // where relative names land (a parameter's own "-o", files per chapter…)
         a += ["-P", outputDir + (job.folder.map { "/" + $0 } ?? "")]
-        if !job.fix.noCookies { a += cookieArgs }
+        a += cookies
         switch job.fix.extractStep {
         case 1: a += ["--extractor-args", "youtube:player_client=web_embedded"]
         case 2: a += ["--force-ipv4"]
@@ -2723,14 +3070,24 @@ final class AppModel: ObservableObject {
             job.note("--- attempt \(attempt): \(job.fix.describe)")
 
             let stallTest = attempt == 1 && fault == "stall"
+            // the signed-in account: a private file for this one run, gone as soon as yt-dlp exits
+            var cookies: (args: [String], file: URL?, error: String?) = ([], nil, nil)
+            if cookiesActive(job) {
+                cookies = await cookieArgs()
+                if let e = cookies.error {
+                    job.note("browser account not readable: \(e) → continuing without it")
+                    job.fix.noCookies = true
+                }
+            }
             let watchdog = startWatchdog(job)
-            let r = await runProcess(stallTest ? "/bin/sleep" : yt, stallTest ? ["600"] : buildArgs(job, attempt: attempt),
+            let r = await runProcess(stallTest ? "/bin/sleep" : yt, stallTest ? ["600"] : buildArgs(job, attempt: attempt, cookies: cookies.args),
                                      started: { p in DispatchQueue.main.async { job.process = p } },
                                      onLine: { line, isErr in
                                          DispatchQueue.main.async { AppModel.shared?.handle(line, job, isErr: isErr) }
                                      })
             watchdog.cancel()
             job.process = nil
+            if let f = cookies.file { try? FileManager.default.removeItem(at: f) }
             let err = r.err.split(separator: "\n")
                 .filter { !$0.hasPrefix("POST|") && !$0.contains("Unknown codec") }.joined(separator: "\n")
             if !err.isEmpty { lastError = err }
@@ -2880,7 +3237,8 @@ final class AppModel: ObservableObject {
                     fail(job, L("החשבון שמחובר ב-\(b) לא נותן גישה לסרטון הזה", "The account signed in to \(b) doesn't have access to this video"))
                 } else {
                     job.needsCookies = true
-                    fail(job, L("הסרטון דורש התחברות ליוטיוב", "This video requires signing in to YouTube"))
+                    let why = cookieProblem.map { L(" (החשבון לא נקרא: \($0))", " (the account couldn't be read: \($0))") } ?? ""
+                    fail(job, L("הסרטון דורש התחברות ליוטיוב", "This video requires signing in to YouTube") + why)
                 }
                 return
             case .convert:
@@ -3177,12 +3535,45 @@ struct MissingToolsBanner: View {
 }
 
 /// Soft rounded panel used for the preview, clip editor and download rows.
+/// One set of measures for the whole window: controls are capsules, surfaces share two corner sizes.
+enum UI {
+    static let card: CGFloat = 14      // cards, panels, banners
+    static let small: CGFloat = 10     // thumbnails, code, list rows
+    static let gap: CGFloat = 14       // between rows of the top section
+}
+
 struct Card: ViewModifier {
     var padding: CGFloat = 14
     func body(content: Content) -> some View {
         content
             .padding(padding)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.05)))
+            .background(RoundedRectangle(cornerRadius: UI.card).fill(Color.primary.opacity(0.05)))
+    }
+}
+
+/// Optional add-ons: lighter than the main choices — outlined, filled only when switched on.
+struct ChipToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View { ChipBody(configuration: configuration) }
+
+    struct ChipBody: View {
+        let configuration: ToggleStyleConfiguration
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            let on = configuration.isOn
+            // drawn by hand (no system button underneath), so nothing but the capsule shows
+            configuration.label
+                .font(.callout)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .foregroundStyle(on ? Color.accentColor : Color.primary.opacity(0.85))
+                .background(Capsule().fill(on ? Color.accentColor.opacity(0.16) : Color.clear))
+                .overlay(Capsule().strokeBorder(on ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.16), lineWidth: 1))
+                .contentShape(Capsule())
+                .onTapGesture { if enabled { configuration.isOn.toggle() } }
+                .opacity(enabled ? 1 : 0.4)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+        }
     }
 }
 extension View {
@@ -3195,7 +3586,7 @@ struct InputSection: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: UI.gap) {
             HStack(spacing: 10) {
                 Image(systemName: "link")
                     .font(.system(size: 15, weight: .medium))
@@ -3220,16 +3611,18 @@ struct InputSection: View {
                         .frame(minWidth: 76)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!m.canDownload)
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.07)))
-            .overlay(RoundedRectangle(cornerRadius: 12)
-                .stroke(focused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: focused ? 2 : 1))
+            // the same inset on every side, so the button's capsule sits concentric in the field's
+            .padding(.leading, 18)
+            .padding(.trailing, 5)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.primary.opacity(0.07)))
+            .overlay(Capsule()
+                .strokeBorder(focused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: focused ? 2 : 1))
 
             if m.info != nil || m.fetchError != nil || m.playlist != nil { PreviewRow() }
             if m.info != nil, m.playlist != nil { PlaylistQuestion() }
@@ -3296,7 +3689,7 @@ struct PreviewRow: View {
                 AsyncImage(url: i.thumbnail) { $0.resizable().aspectRatio(contentMode: .fill) }
                     placeholder: { Color.primary.opacity(0.06) }
                     .frame(width: 176, height: 99)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: UI.small))
                 VStack(alignment: .leading, spacing: 8) {
                     Text(i.title).font(.title3.weight(.semibold)).lineLimit(2)
                     if !i.uploader.isEmpty {
@@ -3320,7 +3713,7 @@ struct PreviewRow: View {
                 AsyncImage(url: pl.entries.first?.thumbnail) { $0.resizable().aspectRatio(contentMode: .fill) }
                     placeholder: { Color.primary.opacity(0.06) }
                     .frame(width: 176, height: 99)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: UI.small))
                 VStack(alignment: .leading, spacing: 8) {
                     Text(pl.title).font(.title3.weight(.semibold)).lineLimit(2)
                     Chip(text: L("פלייליסט · \(pl.entries.count) סרטונים", "Playlist · \(pl.entries.count) videos"), symbol: "list.and.film")
@@ -3372,7 +3765,7 @@ struct AlreadyDownloaded: View {
                 .controlSize(.large)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color.orange.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: UI.card).fill(Color.orange.opacity(0.12)))
     }
 }
 
@@ -3399,7 +3792,7 @@ struct PlaylistQuestion: View {
                 .controlSize(.large)
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.12)))
+            .background(RoundedRectangle(cornerRadius: UI.card).fill(Color.accentColor.opacity(0.12)))
         }
     }
 }
@@ -3408,8 +3801,8 @@ struct ControlsRow: View {
     @EnvironmentObject var m: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: UI.gap) {
+            HStack(spacing: 10) {
                 Picker("", selection: $m.kind) {
                     Label(L("וידאו", "Video"), systemImage: "film").tag(MediaKind.video)
                     Label(L("אודיו", "Audio"), systemImage: "music.note").tag(MediaKind.audio)
@@ -3464,7 +3857,7 @@ struct ControlsRow: View {
                 }
                 .help(L("פרמטרים של yt-dlp ועיבוד ב-ffmpeg", "yt-dlp parameters and ffmpeg processing"))
             }
-            .toggleStyle(.button)
+            .toggleStyle(ChipToggleStyle())
         }
         .controlSize(.large)
     }
@@ -3548,15 +3941,15 @@ struct EmptyState: View {
                     .font(.system(size: 40, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
             }
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 Tip(symbol: "music.note.list",
                     title: L("פלייליסט שלם", "Whole playlists"),
                     text: L("קישור לפלייליסט מוריד את כל הסרטונים לתיקייה אחת, ממוספרים לפי הסדר.",
                             "A playlist link downloads every video into one folder, numbered in order."))
                 Tip(symbol: "scissors",
                     title: L("רק קטע", "Just a part"),
-                    text: L("לפי זמנים או לפי פרק. קישור שהועתק מנקודה מסוימת בסרטון מתחיל את הקטע משם.",
-                            "By time or by chapter. A link copied at a moment in the video starts the clip there."))
+                    text: L("לפי זמנים או לפי פרק. קישור עם זמן מתחיל את הקטע משם.",
+                            "By time or chapter. A link with a timestamp starts the clip there."))
                 Tip(symbol: "dot.radiowaves.left.and.right",
                     title: L("שידורים חיים", "Live streams"),
                     text: L("מקליט מהרגע שלוחצים עד שעוצרים, והקובץ נשמר כשעוצרים.",
@@ -3567,10 +3960,10 @@ struct EmptyState: View {
                             "Copied a link? It fills in by itself when you come back to the app."))
                 Tip(symbol: "lock.open",
                     title: L("סרטונים נעולים", "Locked videos"),
-                    text: L("הגבלת גיל או תוכן לחברי ערוץ: בהגדרות אפשר להתחבר לחשבון היוטיוב שלך דרך הדפדפן.",
-                            "Age-restricted or members-only: in Settings you can sign in with your YouTube account from your browser."))
+                    text: L("הגבלת גיל או חברי ערוץ: בהגדרות מתחברים דרך הדפדפן.",
+                            "Age-restricted or members-only: sign in through your browser in Settings."))
             }
-            .frame(maxWidth: 480)
+            .frame(maxWidth: 520)
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3586,13 +3979,14 @@ struct Tip: View {
             Image(systemName: symbol)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.accentColor)
-                .frame(width: 36, height: 36)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.12)))
+                .frame(width: 38, height: 38)
+                .background(Circle().fill(Color.accentColor.opacity(0.14)))
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.body.weight(.semibold))
-                Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(text).font(.callout).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
             }
         }
+        .frame(height: 40)
     }
 }
 
@@ -3650,7 +4044,7 @@ struct JobRow: View {
                 }
             }
             .frame(width: 112, height: 63)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: UI.small))
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(job.info.title).font(.headline).lineLimit(1)
@@ -3680,7 +4074,7 @@ struct JobRow: View {
             actions
         }
         .card(padding: 12)
-        .overlay(RoundedRectangle(cornerRadius: 14)
+        .overlay(RoundedRectangle(cornerRadius: UI.card)
             .stroke(job.hovering ? Color.accentColor.opacity(0.35) : .clear, lineWidth: 1.5))
         .contentShape(Rectangle())
         .onHover { job.hovering = $0 }
@@ -3829,10 +4223,20 @@ struct SettingsView: View {
                         Text($0.name).tag($0.id)
                     }
                 }
+                let profiles = browserProfiles(m.cookiesBrowser)
+                if profiles.count > 1 {
+                    Picker(L("פרופיל", "Profile"), selection: m.cookiesProfileBinding) {
+                        ForEach(profiles) { Text($0.name).tag($0.id) }
+                    }
+                }
+                if let problem = m.cookieProblem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
             } header: {
                 Text(L("סרטונים שדורשים התחברות", "Videos that require sign-in"))
             } footer: {
-                Text(L("נחוץ רק לסרטונים עם הגבלת גיל, לחברי ערוץ או כשיוטיוב שואל \"האם אתה רובוט\". בפעם הראשונה macOS יבקש אישור לגשת לסיסמאות הדפדפן. Safari דורש גם הרשאת Full Disk Access.", "Only needed for age-restricted or members-only videos, or when YouTube asks whether you are a robot. The first time, macOS will ask permission to access the browser's passwords. Safari also needs Full Disk Access."))
+                Text(L("נחוץ רק לסרטונים עם הגבלת גיל, לחברי ערוץ או כשיוטיוב שואל \"האם אתה רובוט\". YTD קורא מהפרופיל רק את העוגיות של יוטיוב וגוגל, לקובץ זמני שנמחק בסוף כל הורדה. מומלץ פרופיל נפרד שמחובר לחשבון גוגל משני: כך החשבון הראשי לא בסיכון. בפעם הראשונה macOS יבקש לאשר ל-YTD גישה למפתח של הדפדפן. Safari דורש Full Disk Access, ובו yt-dlp קורא בעצמו את כל העוגיות.",
+                       "Only needed for age-restricted or members-only videos, or when YouTube asks whether you are a robot. YTD reads only YouTube and Google cookies from the profile, into a temporary file that's deleted after every download. A separate profile signed in to a secondary Google account is best: your main account stays out of it. The first time, macOS asks you to let YTD use the browser's key. Safari needs Full Disk Access, and with it yt-dlp reads all of Safari's cookies itself."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section(L("עדכונים", "Updates")) {
@@ -3987,7 +4391,7 @@ struct CodeText: View {
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            .background(RoundedRectangle(cornerRadius: UI.small).fill(Color.primary.opacity(0.06)))
             .environment(\.layoutDirection, .leftToRight)
     }
 }
@@ -4239,7 +4643,7 @@ struct CommandHistory: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(c.pinned ? 0.07 : 0.035)))
+                    .background(RoundedRectangle(cornerRadius: UI.small).fill(Color.primary.opacity(c.pinned ? 0.07 : 0.035)))
                 }
             }
         }
@@ -4265,7 +4669,7 @@ struct RecipeCard: View {
                 Spacer(minLength: 0)
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04)))
+            .background(RoundedRectangle(cornerRadius: UI.card).fill(selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -4279,6 +4683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { AppModel.shared?.killAll() }
+        clearCookieFiles()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
