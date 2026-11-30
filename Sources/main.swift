@@ -907,6 +907,11 @@ final class AppModel: ObservableObject {
     enum UpdateState: Equatable {
         case idle, checking, upToDate, available(String), updating, updated, notYet(String), failed
     }
+    /// Updates of YTD itself (yt-dlp has its own `updateState`).
+    @Published var appUpdate: AppUpdate = .idle
+    enum AppUpdate: Equatable {
+        case idle, checking, upToDate, available(String), installing, failed, installFailed(String)
+    }
     @Published var playlist: PlaylistInfo?
     @Published var wholePlaylist = false
     private var playlistTask: Task<Void, Never>?
@@ -1018,7 +1023,10 @@ final class AppModel: ObservableObject {
         if let arg = CommandLine.arguments.dropFirst().first(where: looksLikeURL) { url = arg }
         checkClipboard()
         Task { version = await currentVersion() }
-        if autoUpdate { Task { await checkForUpdateOnLaunch() } }
+        if autoUpdate {
+            Task { await checkForUpdateOnLaunch() }
+            Task { await checkAppUpdate() }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
                                                object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { AppModel.shared?.checkClipboard() }
@@ -1093,6 +1101,17 @@ final class AppModel: ObservableObject {
                     let t = "RESTORED|" + m.jobs.map { "\($0.state):\($0.info.title.prefix(18)):\($0.detail.prefix(24))" }.joined(separator: "|") + "\n"
                     FileHandle.standardError.write(t.data(using: .utf8)!)
                     m.retryAll()
+                }
+            }
+            if env["YTD_APPUPDATE"] != nil {       // check, then press "Update & relaunch"
+                Task {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    while let m = AppModel.shared, m.appUpdate == .checking || m.appUpdate == .idle {
+                        if m.appUpdate == .idle { await m.checkAppUpdate() }
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                    FileHandle.standardError.write("APPUPDATE \(String(describing: AppModel.shared?.appUpdate))\n".data(using: .utf8)!)
+                    if env["YTD_APPUPDATE"] == "install" { AppModel.shared?.installAppUpdate() }
                 }
             }
             if env["YTD_UPDATECHECK"] != nil {
@@ -1194,6 +1213,7 @@ final class AppModel: ObservableObject {
 
     /// Step 1 (the Settings button): only look, don't change anything.
     func checkForUpdates() {
+        if appUpdate != .installing { Task { await checkAppUpdate() } }
         guard updateState != .checking, updateState != .updating else { return }
         updateState = .checking
         Task {
@@ -1211,6 +1231,81 @@ final class AppModel: ObservableObject {
         Task {
             await update(force: true)
             updateState = version >= latest ? .updated : .notYet(latest)
+        }
+    }
+
+    // MARK: updating YTD itself
+
+    static let appRepo = "eliyahillel/YTD"
+
+    var appVersion: String {
+        ProcessInfo.processInfo.environment["YTD_APPVERSION"]          // test hook: pretend to be older
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+    }
+
+    /// Installed with `brew install eliyahillel/tap/ytd` (so the update button can do it in place).
+    var brewInstalled: Bool {
+        Bundle.main.bundleURL.resolvingSymlinksInPath().path.contains("/Cellar/ytd/")
+    }
+
+    /// "1.0.10" is newer than "1.0.9".
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    private func latestAppVersion() async -> String? {
+        guard let url = URL(string: "https://api.github.com/repos/\(Self.appRepo)/tags?per_page=100") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        let versions = list.compactMap { $0["name"] as? String }
+            .map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }
+            .filter { $0.range(of: #"^\d+(\.\d+)*$"#, options: .regularExpression) != nil }
+        return versions.max { Self.isNewer($1, than: $0) }
+    }
+
+    func checkAppUpdate() async {
+        guard appUpdate != .installing, appUpdate != .checking else { return }
+        appUpdate = .checking
+        guard let latest = await latestAppVersion() else { appUpdate = .failed; return }
+        appUpdate = Self.isNewer(latest, than: appVersion) ? .available(latest) : .upToDate
+    }
+
+    /// Homebrew copy: upgrade in place and relaunch. Any other copy: open the project page.
+    func installAppUpdate() {
+        guard case .available = appUpdate else { return }
+        guard brewInstalled, let brew = Tools.find("brew") else {
+            if let u = URL(string: "https://github.com/\(Self.appRepo)") { NSWorkspace.shared.open(u) }
+            return
+        }
+        appUpdate = .installing
+        Task {
+            while hasActive { try? await Task.sleep(nanoseconds: 2_000_000_000) }   // let downloads finish first
+            _ = await runProcess(brew, ["update", "--quiet"])
+            let r = await runProcess(brew, ["upgrade", "eliyahillel/tap/ytd"])
+            let prefix = ((brew as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            let app = prefix + "/opt/ytd/YTD.app"
+            let plist = NSDictionary(contentsOfFile: app + "/Contents/Info.plist")
+            let now = plist?["CFBundleShortVersionString"] as? String ?? ""
+            guard Self.isNewer(now, than: appVersion) else {
+                let why = (r.err + "\n" + r.out).split(separator: "\n").last { $0.contains("Error") }.map(String.init)
+                appUpdate = .installFailed(why ?? L("Homebrew לא התקין את הגרסה החדשה", "Homebrew didn't install the new version"))
+                return
+            }
+            // reopen the new copy a moment after this one quits
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", app]
+            try? p.run()
+            saveHistory()
+            NSApp.terminate(nil)
         }
     }
 
@@ -2803,46 +2898,60 @@ struct RangeEditor: View {
     }
 }
 
-struct KeyHint: View {
-    let key: String
-    let text: String
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(key)
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.1)))
-            Text(text).foregroundStyle(.secondary)
-        }
-    }
-}
-
 struct EmptyState: View {
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 30) {
             ZStack {
-                Circle().fill(Color.accentColor.opacity(0.14)).frame(width: 112, height: 112)
+                Circle().fill(Color.accentColor.opacity(0.14)).frame(width: 96, height: 96)
                 Image(systemName: "arrow.down.to.line")
-                    .font(.system(size: 46, weight: .semibold))
+                    .font(.system(size: 40, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
             }
-            VStack(spacing: 6) {
-                Text(L("מה מורידים היום?", "What are we downloading today?")).font(.title.weight(.semibold))
-                Text(L("העתק קישור מיוטיוב וחזור לכאן. הוא ייכנס לבד.", "Copy a YouTube link and come back. It fills in by itself."))
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                Tip(symbol: "music.note.list",
+                    title: L("פלייליסט שלם", "Whole playlists"),
+                    text: L("קישור לפלייליסט מוריד את כל הסרטונים לתיקייה אחת, ממוספרים לפי הסדר.",
+                            "A playlist link downloads every video into one folder, numbered in order."))
+                Tip(symbol: "scissors",
+                    title: L("רק קטע", "Just a part"),
+                    text: L("לפי זמנים או לפי פרק. קישור שהועתק מנקודה מסוימת בסרטון מתחיל את הקטע משם.",
+                            "By time or by chapter. A link copied at a moment in the video starts the clip there."))
+                Tip(symbol: "dot.radiowaves.left.and.right",
+                    title: L("שידורים חיים", "Live streams"),
+                    text: L("מקליט מהרגע שלוחצים עד שעוצרים, והקובץ נשמר כשעוצרים.",
+                            "Records from when you press Download until you stop, then saves the file."))
+                Tip(symbol: "doc.on.clipboard",
+                    title: L("בלי להדביק", "No pasting needed"),
+                    text: L("העתקת קישור? הוא נכנס לבד כשחוזרים לאפליקציה.",
+                            "Copied a link? It fills in by itself when you come back to the app."))
+                Tip(symbol: "lock.open",
+                    title: L("סרטונים נעולים", "Locked videos"),
+                    text: L("הגבלת גיל או תוכן לחברי ערוץ: בהגדרות אפשר להתחבר לחשבון היוטיוב שלך דרך הדפדפן.",
+                            "Age-restricted or members-only: in Settings you can sign in with your YouTube account from your browser."))
             }
-            HStack(spacing: 22) {
-                KeyHint(key: "⌘V", text: L("הדבקה", "Paste"))
-                KeyHint(key: "↩", text: L("הורדה", "Download"))
-                KeyHint(key: "⌘,", text: L("הגדרות", "Settings"))
-            }
-            .font(.body)
-            .padding(.top, 4)
+            .frame(maxWidth: 480)
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct Tip: View {
+    let symbol: String
+    let title: String
+    let text: String
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.12)))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.semibold))
+                Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -3013,6 +3122,23 @@ struct FooterBar: View {
                 }
             }
             Spacer()
+            switch m.appUpdate {
+            case .available(let v):
+                Button { m.installAppUpdate() } label: {
+                    Label(L("גרסה \(v) זמינה · עדכן", "Version \(v) is out · Update"), systemImage: "arrow.down.circle.fill")
+                }
+                .foregroundStyle(Color.accentColor)
+                .help(m.brewInstalled ? L("מעדכן ופותח את האפליקציה מחדש", "Updates and reopens the app")
+                                      : L("פותח את דף הפרויקט", "Opens the project page"))
+            case .installing:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(m.hasActive ? L("YTD יתעדכן כשההורדות יסתיימו", "YTD will update when downloads finish")
+                                     : L("מעדכן את YTD…", "Updating YTD…"))
+                }
+            default:
+                EmptyView()
+            }
             SettingsLink { Label(L("הגדרות", "Settings"), systemImage: "gearshape") }.help(L("הגדרות (⌘,)", "Settings (⌘,)"))
         }
         .buttonStyle(.borderless)
@@ -3060,8 +3186,25 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section(L("עדכונים", "Updates")) {
-                Toggle(L("בדוק עדכון ל-yt-dlp בכל פתיחה של האפליקציה", "Check for a yt-dlp update every time the app opens"), isOn: $m.autoUpdate)
+                Toggle(L("בדוק עדכונים בכל פתיחה של האפליקציה", "Check for updates every time the app opens"), isOn: $m.autoUpdate)
                 HStack(spacing: 10) {
+                    Text("YTD").fontWeight(.semibold).frame(width: 52, alignment: .leading)
+                    appStatus
+                    Spacer()
+                    switch m.appUpdate {
+                    case .checking, .installing:
+                        ProgressView().controlSize(.small)
+                    case .available:
+                        Button(m.brewInstalled ? L("עדכן ופתח מחדש", "Update & reopen") : L("לדף הפרויקט", "Project page")) {
+                            m.installAppUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    default:
+                        EmptyView()
+                    }
+                }
+                HStack(spacing: 10) {
+                    Text("yt-dlp").fontWeight(.semibold).frame(width: 52, alignment: .leading)
                     updateStatus
                     Spacer()
                     switch m.updateState {
@@ -3071,8 +3214,14 @@ struct SettingsView: View {
                         Button(L("עדכן ל-\(v)", "Update to \(v)")) { m.installUpdate() }
                             .buttonStyle(.borderedProminent)
                     default:
-                        Button(L("בדוק עדכונים", "Check for updates")) { m.checkForUpdates() }
+                        EmptyView()
                     }
+                }
+                HStack {
+                    Spacer()
+                    Button(L("בדוק עדכונים", "Check for updates")) { m.checkForUpdates() }
+                        .disabled(m.updateState == .checking || m.updateState == .updating
+                                  || m.appUpdate == .checking || m.appUpdate == .installing)
                 }
             }
         }
@@ -3083,6 +3232,34 @@ struct SettingsView: View {
 }
 
 extension SettingsView {
+    @ViewBuilder var appStatus: some View {
+        switch m.appUpdate {
+        case .idle:
+            Text(L("גרסה \(m.appVersion)", "Version \(m.appVersion)"))
+        case .checking:
+            Text(L("בודק אם יש גרסה חדשה…", "Checking for a newer version…")).foregroundStyle(.secondary)
+        case .upToDate:
+            Label(L("הגרסה העדכנית ביותר (\(m.appVersion))", "Latest version (\(m.appVersion))"),
+                  systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+        case .available(let v):
+            Label(m.brewInstalled
+                    ? L("יש גרסה חדשה: \(v). מותקנת: \(m.appVersion)", "New version: \(v). Installed: \(m.appVersion)")
+                    : L("יש גרסה חדשה: \(v). העותק הזה לא הותקן דרך Homebrew, אז מעדכנים מדף הפרויקט.",
+                        "New version: \(v). This copy wasn't installed with Homebrew, so update it from the project page."),
+                  systemImage: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+        case .installing:
+            Text(m.hasActive ? L("יתעדכן כשההורדות יסתיימו", "Will update when downloads finish")
+                             : L("מעדכן… האפליקציה תיפתח מחדש", "Updating… the app will reopen"))
+                .foregroundStyle(.secondary)
+        case .failed:
+            Label(L("הבדיקה נכשלה. יש חיבור לאינטרנט?", "Couldn't check. Are you online?"),
+                  systemImage: "wifi.slash").foregroundStyle(.orange)
+        case .installFailed(let why):
+            Label(L("העדכון נכשל: \(why)", "Update failed: \(why)"),
+                  systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }
+    }
+
     @ViewBuilder var updateStatus: some View {
         switch m.updateState {
         case .idle:
