@@ -461,6 +461,24 @@ struct DownloadOptions: Codable {
     var videoMax: Int?
     var exactCut = false        // a clip: cut precisely, which re-encodes to H.264
     var embed = true            // write title/channel/date and the cover image into the file
+    var extra: [String]?        // advanced: more yt-dlp parameters
+    var ffmpeg: FFStep?         // advanced: ffmpeg processing after the download
+
+    /// The advanced parameters pick the streams themselves, so the app's quality checks don't apply.
+    var overridesFormat: Bool {
+        (extra ?? []).contains { a in
+            let n = a.hasPrefix("--") ? String(a.split(separator: "=").first ?? "") : a
+            return ["-f", "--format", "-S", "--format-sort", "-x", "--extract-audio"].contains(n)
+        }
+    }
+
+    /// Parameters that make the file legitimately shorter than the video.
+    var changesLength: Bool {
+        (extra ?? []).contains { a in
+            ["--sponsorblock-remove", "--download-sections", "--remove-chapters", "--postprocessor-args", "--ppa",
+             "--exec", "--use-postprocessor"].contains { a.hasPrefix($0) }
+        }
+    }
 
     var hasExtras: Bool { subs || thumb || infoFile }
 
@@ -487,6 +505,8 @@ struct DownloadOptions: Codable {
         if subs { parts.append(L("כתוביות", "Subtitles")) }
         if thumb { parts.append(L("תמונה", "Thumbnail")) }
         if infoFile { parts.append(L("תיאור", "Description")) }
+        if let e = extra, !e.isEmpty { parts.append("yt-dlp+") }
+        if let f = ffmpeg { parts.append("ffmpeg: \(f.tag)") }
         return parts.joined(separator: " · ")
     }
 
@@ -545,6 +565,339 @@ var installedBrowsers: [(id: String, name: String)] {
     return found.isEmpty ? browsers : found
 }
 
+// MARK: - Advanced: extra yt-dlp parameters and an ffmpeg step after the download
+
+/// Undoes what macOS "smart" typing does to commands copied from notes or web pages.
+func plainCommandText(_ s: String) -> String {
+    var t = s
+    for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'"), ("—", "--"), ("–", "-"), ("\u{00A0}", " ")] {
+        t = t.replacingOccurrences(of: a, with: b)
+    }
+    return t
+}
+
+/// Splits a command line the way a shell would: quotes, backslash escapes, line continuations.
+func shellSplit(_ s: String) -> [String] {
+    var out: [String] = [], cur = "", inToken = false
+    var quote: Character?
+    let c = Array(plainCommandText(s))
+    var i = 0
+    while i < c.count {
+        let ch = c[i]
+        if let q = quote {
+            if ch == q { quote = nil }
+            else if ch == "\\", q == "\"", i + 1 < c.count, "\"\\$`".contains(c[i + 1]) { i += 1; cur.append(c[i]) }
+            else { cur.append(ch) }
+        } else if ch == "'" || ch == "\"" {
+            quote = ch; inToken = true
+        } else if ch == "\\", i + 1 < c.count {
+            i += 1
+            if c[i] != "\n" { cur.append(c[i]); inToken = true }
+        } else if ch.isWhitespace {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+        } else {
+            cur.append(ch); inToken = true
+        }
+        i += 1
+    }
+    if inToken { out.append(cur) }
+    return out
+}
+
+/// The reverse: a readable command line, quoting only what needs it.
+func shellJoin(_ args: [String]) -> String {
+    args.map { a in
+        if a.isEmpty { return "''" }
+        let safe = a.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "-_.,:=/+%@".unicodeScalars.contains($0) }
+        return safe ? a : "'" + a.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }.joined(separator: " ")
+}
+
+/// Options the app itself depends on (progress, file names, one video per job); a pasted command can't change them.
+let appOwnedFlags: [String: Int] = [       // flag → how many values follow it
+    "-q": 0, "--quiet": 0, "--no-progress": 0, "-j": 0, "--dump-json": 0, "-J": 0, "--dump-single-json": 0,
+    "-s": 0, "--simulate": 0, "--skip-download": 0, "-U": 0, "--update": 0, "-F": 0, "--list-formats": 0,
+    "--list-subs": 0, "--flat-playlist": 0, "--yes-playlist": 0, "--newline": 0, "--progress": 0,
+    "-O": 1, "--print": 1, "--progress-template": 1, "-a": 1, "--batch-file": 1, "--update-to": 1,
+    "--print-to-file": 2,
+]
+/// Options whose value is itself a link (so that link isn't mistaken for the video).
+let urlValueFlags: Set<String> = ["--proxy", "--geo-verification-proxy", "--referer", "--add-headers", "--add-header",
+                                  "--source-address", "--xff", "--cn-verification-proxy"]
+
+struct ExtraArgs {
+    var args: [String] = []
+    var removed: [String] = []
+    var link: String?
+}
+
+private func isYtdlpName(_ s: String) -> Bool {
+    let n = (s as NSString).lastPathComponent
+    return n == "yt-dlp" || n == "yt-dlp_macos" || n == "youtube-dl"
+}
+
+func parseYtdlpArgs(_ text: String) -> ExtraArgs {
+    var t = shellSplit(text)
+    if let f = t.first, isYtdlpName(f) { t.removeFirst() }
+    var r = ExtraArgs()
+    var i = 0
+    while i < t.count {
+        let a = t[i]
+        let name = a.hasPrefix("--") ? String(a.split(separator: "=", maxSplits: 1).first ?? "") : a
+        if let n = appOwnedFlags[name] {
+            r.removed.append(name)
+            i += 1 + (a.contains("=") ? 0 : n)
+            continue
+        }
+        if !a.hasPrefix("-"), looksLikeURL(a), !(i > 0 && urlValueFlags.contains(t[i - 1])) {
+            if r.link == nil { r.link = a }
+            i += 1
+            continue
+        }
+        r.args.append(a)
+        i += 1
+    }
+    return r
+}
+
+/// A pasted "yt-dlp … <link>" command: the parameters without the program name and the link, plus the link.
+func splitCommand(_ text: String) -> (params: String, link: String?) {
+    var t = shellSplit(text)
+    if let f = t.first, isYtdlpName(f) { t.removeFirst() }
+    var link: String?
+    t = t.enumerated().filter { i, a in
+        if link == nil, !a.hasPrefix("-"), looksLikeURL(a), !(i > 0 && urlValueFlags.contains(t[i - 1])) { link = a; return false }
+        return true
+    }.map { $0.element }
+    return (shellJoin(t), link)
+}
+
+struct AdvOption: Identifiable {
+    enum Kind { case toggle, text(String), choice([String]) }
+    let id: String
+    let section: Int
+    let kind: Kind
+    let t: (String, String)
+    let h: (String, String)
+    let build: (String) -> [String]
+    var title: String { L(t.0, t.1) }
+    var help: String { L(h.0, h.1) }
+    /// What it adds to the command, shown small under the explanation.
+    var flags: String {
+        switch kind {
+        case .toggle: return shellJoin(build("1"))
+        case .text(let p): return shellJoin(build(p))
+        case .choice(let c): return shellJoin(build(c.first ?? ""))
+        }
+    }
+}
+
+let advSections: [(String, String)] = [("פורמט ואיכות", "Format & quality"), ("תוכן", "Content"), ("רשת", "Network"), ("קבצים", "Files")]
+
+let ytdlpCatalog: [AdvOption] = [
+    AdvOption(id: "format", section: 0, kind: .text("137+140"),
+              t: ("קוד פורמט", "Format code"),
+              h: ("בחירה ידנית של הזרמים להורדה. אפשר לבחור מהטבלה של הסרטון. גובר על הרזולוציה והקודק שבמסך הראשי.",
+                  "Picks exactly which streams to download. You can choose from the video's table. Overrides the resolution and codec on the main screen."),
+              build: { ["-f", $0] }),
+    AdvOption(id: "merge", section: 0, kind: .choice(["mp4", "mkv", "webm", "mov"]),
+              t: ("סוג קובץ לחיבור", "Merge into"),
+              h: ("סוג הקובץ שמתקבל כשמחברים וידאו ואודיו נפרדים.", "The file type used when separate video and audio are joined."),
+              build: { ["--merge-output-format", $0] }),
+    AdvOption(id: "remux", section: 0, kind: .choice(["mp4", "mkv", "mov"]),
+              t: ("העברה לסוג קובץ אחר", "Remux to"),
+              h: ("משנה את סוג הקובץ בלי לקודד מחדש: מהיר ובלי איבוד איכות.", "Changes the file type without re-encoding: fast, with no quality loss."),
+              build: { ["--remux-video", $0] }),
+    AdvOption(id: "sbremove", section: 1, kind: .toggle,
+              t: ("הסרת קטעי חסות", "Cut out sponsor segments"),
+              h: ("חותך פרסומות מובנות, קידום עצמי ובקשות להירשם לערוץ, לפי מאגר SponsorBlock.",
+                  "Removes in-video ads, self-promotion and subscribe reminders, using the SponsorBlock database."),
+              build: { _ in ["--sponsorblock-remove", "sponsor,selfpromo,interaction"] }),
+    AdvOption(id: "sbmark", section: 1, kind: .toggle,
+              t: ("סימון קטעי חסות כפרקים", "Mark sponsor segments as chapters"),
+              h: ("לא חותך כלום. רק מוסיף פרקים, כדי שיהיה קל לדלג.", "Doesn't cut anything; adds chapters so they're easy to skip."),
+              build: { _ in ["--sponsorblock-mark", "all"] }),
+    AdvOption(id: "embedchapters", section: 1, kind: .toggle,
+              t: ("פרקים בתוך הקובץ", "Chapters inside the file"),
+              h: ("שומר את הפרקים של הסרטון בקובץ, כדי לקפוץ ביניהם בנגן.", "Keeps the video's chapters in the file so players can jump between them."),
+              build: { _ in ["--embed-chapters"] }),
+    AdvOption(id: "splitchapters", section: 1, kind: .toggle,
+              t: ("קובץ לכל פרק", "A file per chapter"),
+              h: ("בנוסף לקובץ המלא, שומר כל פרק כקובץ נפרד.", "Besides the full file, saves each chapter as its own file."),
+              build: { _ in ["--split-chapters"] }),
+    AdvOption(id: "embedsubs", section: 1, kind: .text("he,en"),
+              t: ("כתוביות בתוך הקובץ", "Subtitles inside the file"),
+              h: ("מטמיע כתוביות בשפות שכתובות כאן, כולל כתוביות אוטומטיות. אפשר להדליק ולכבות אותן בנגן.",
+                  "Embeds subtitles in the languages listed, including auto-generated ones. They can be switched on and off in the player."),
+              build: { ["--embed-subs", "--write-subs", "--write-auto-subs", "--sub-langs", $0] }),
+    AdvOption(id: "mtime", section: 1, kind: .toggle,
+              t: ("תאריך הקובץ = תאריך ההעלאה", "File date = upload date"),
+              h: ("במקום תאריך ההורדה, הקובץ יקבל את התאריך שבו הסרטון עלה ליוטיוב.", "The file gets the date the video was uploaded instead of today's date."),
+              build: { _ in ["--exec", "touch -t %(upload_date)q1200 %(filepath)q"] }),
+    AdvOption(id: "rate", section: 2, kind: .text("5M"),
+              t: ("הגבלת מהירות", "Speed limit"),
+              h: ("מגביל את קצב ההורדה (5M = חמישה מגה-בייט בשנייה), כדי שהאינטרנט בבית לא ייחנק.",
+                  "Caps the download rate (5M = five megabytes per second) so the rest of the network stays usable."),
+              build: { ["-r", $0] }),
+    AdvOption(id: "frags", section: 2, kind: .choice(["1", "8", "16"]),
+              t: ("חלקים במקביל", "Parallel pieces"),
+              h: ("כמה חלקים מורידים בבת אחת (רגיל: 4). יותר יכול להאיץ, ופחות יכול לעזור בחיבור חלש.",
+                  "How many pieces download at once (normally 4). More can be faster; fewer can help on a weak connection."),
+              build: { ["-N", $0] }),
+    AdvOption(id: "ipv4", section: 2, kind: .toggle,
+              t: ("רק IPv4", "IPv4 only"),
+              h: ("לפעמים פותר חסימות או איטיות של יוטיוב.", "Sometimes fixes YouTube blocks or slowness."),
+              build: { _ in ["-4"] }),
+    AdvOption(id: "proxy", section: 2, kind: .text("socks5://127.0.0.1:1080"),
+              t: ("פרוקסי", "Proxy"),
+              h: ("מוריד דרך שרת פרוקסי או VPN.", "Downloads through a proxy server or VPN."),
+              build: { ["--proxy", $0] }),
+    AdvOption(id: "restrict", section: 3, kind: .toggle,
+              t: ("שמות קבצים באנגלית בלבד", "Plain ASCII file names"),
+              h: ("בלי עברית, רווחים ותווים מיוחדים. למערכות ולתוכנות ישנות.", "No Hebrew, spaces or special characters. For old systems and software."),
+              build: { _ in ["--restrict-filenames"] }),
+    AdvOption(id: "infojson", section: 3, kind: .toggle,
+              t: ("קובץ נתונים מלא (JSON)", "Full metadata (JSON)"),
+              h: ("כל המידע שיש על הסרטון בקובץ JSON, למשל לארכיון.", "Everything known about the video in a JSON file, e.g. for archiving."),
+              build: { _ in ["--write-info-json"] }),
+]
+
+/// A command typed in one of the advanced fields, remembered for next time (parameters only, never the link or file names).
+struct SavedCommand: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var text: String
+    var ext: String = ""         // ffmpeg: the new file type that went with it
+    var pinned = false
+    var used = Date()
+}
+
+/// What ffmpeg does to the finished file.
+struct FFStep: Codable, Equatable {
+    var args: [String]
+    var ext: String          // "" = same as the downloaded file
+    var tag: String          // added to the new file's name
+    var keepOriginal: Bool
+}
+
+struct FFRecipe: Identifiable {
+    let id: String
+    let t: (String, String)
+    let h: (String, String)
+    let tag: String
+    /// nil = doesn't apply to this kind of file
+    let make: (_ kind: MediaKind, _ audio: AudioFormat) -> (args: [String], ext: String)?
+    var title: String { L(t.0, t.1) }
+    var help: String { L(h.0, h.1) }
+}
+
+private let mainStreams = ["-map", "0:V:0", "-map", "0:a:0?"]      // the real video (not the cover picture) and its sound
+
+let ffRecipes: [FFRecipe] = [
+    FFRecipe(id: "prores", t: ("\u{200F}ProRes לעריכה", "ProRes for editing"),
+             h: ("קובץ גדול שרץ חלק ב-DaVinci Resolve, ב-Final Cut וב-Premiere. מקודד בשבב של המק, אז זה מהיר.",
+                 "A large file that edits smoothly in DaVinci Resolve, Final Cut and Premiere. Encoded by the Mac's chip, so it's fast."),
+             tag: "ProRes",
+             make: { k, _ in k == .video ? (mainStreams + ["-c:v", "prores_videotoolbox", "-profile:v", "2", "-c:a", "pcm_s16le"], "mov") : nil }),
+    FFRecipe(id: "hevc", t: ("\u{200F}HEVC: חצי מהגודל", "HEVC: half the size"),
+             h: ("בערך אותה איכות בחצי מקום. נפתח בכל מכשיר של אפל.", "About the same quality in half the space. Opens on every Apple device."),
+             tag: "HEVC",
+             make: { k, _ in k == .video ? (mainStreams + ["-c:v", "hevc_videotoolbox", "-q:v", "60", "-tag:v", "hvc1",
+                                                          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"], "mp4") : nil }),
+    FFRecipe(id: "small", t: ("קטן לשליחה", "Small, for sharing"),
+             h: ("ברזולוציה 720p ובקצב נמוך. מתאים לוואטסאפ ולמייל.", "720p at a low bitrate. Good for WhatsApp and email."),
+             tag: "small",
+             make: { k, _ in k == .video ? (mainStreams + ["-vf", "scale=-2:'min(720,ih)'", "-c:v", "h264_videotoolbox", "-b:v", "2500k",
+                                                          "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"], "mp4") : nil }),
+    FFRecipe(id: "vertical", t: ("אנכי 9:16", "Vertical 9:16"),
+             h: ("חותך את מרכז התמונה לפורמט של סטוריז, שורטס וטיקטוק.", "Crops the middle of the picture to the Stories, Shorts and TikTok format."),
+             tag: "9x16",
+             make: { k, _ in k == .video ? (mainStreams + ["-vf", "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1",
+                                                          "-c:v", "h264_videotoolbox", "-q:v", "65", "-c:a", "aac", "-b:a", "192k"], "mp4") : nil }),
+    FFRecipe(id: "loudnorm", t: ("השוואת עוצמת הקול", "Even out the volume"),
+             h: ("מביא את הקול לעוצמה אחידה, לפי התקן של שירותי הסטרימינג. התמונה לא משתנה.",
+                 "Brings the sound to a steady level, to the streaming-services standard. The picture isn't touched."),
+             tag: "loudnorm",
+             make: { k, a in
+                 let f = ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+                 if k == .video { return (mainStreams + ["-c:v", "copy"] + f + ["-c:a", "aac", "-b:a", "256k"], "mp4") }
+                 return a == .mp3 ? (["-map", "0:a:0"] + f + ["-c:a", "libmp3lame", "-q:a", "0"], "mp3")
+                                  : (["-map", "0:a:0"] + f + ["-c:a", "aac", "-b:a", "256k"], "m4a")
+             }),
+    FFRecipe(id: "fps30", t: ("30 פריימים לשנייה", "30 frames per second"),
+             h: ("ממיר סרטון של 60 פריימים ל-30, לתוכנות או למכשירים שמתקשים איתו.", "Turns a 60 fps video into 30 fps, for software or devices that struggle with it."),
+             tag: "30fps",
+             make: { k, _ in k == .video ? (mainStreams + ["-vf", "fps=30", "-c:v", "h264_videotoolbox", "-q:v", "65", "-c:a", "aac", "-b:a", "256k"], "mp4") : nil }),
+    FFRecipe(id: "mute", t: ("בלי קול", "No sound"),
+             h: ("מוריד את פס הקול. התמונה נשארת בדיוק כמו שהיא.", "Drops the soundtrack. The picture stays exactly as it is."),
+             tag: "no audio",
+             make: { k, _ in k == .video ? (["-map", "0:V:0", "-c:v", "copy", "-an"], "") : nil }),
+    FFRecipe(id: "gif", t: ("GIF", "GIF"),
+             h: ("אנימציה ברוחב 480 פיקסלים. מתאים לקטעים של כמה שניות, אז כדאי לשלב עם \"רק קטע\".",
+                 "A 480-pixel-wide animation. Best for a few seconds, so combine it with \"Clip only\"."),
+             tag: "GIF",
+             make: { k, _ in k == .video ? (["-map", "0:V:0", "-vf", "fps=12,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                                             "-loop", "0"], "gif") : nil }),
+]
+
+/// A pasted ffmpeg command: keeps only the processing part (no program name, input, overwrite flag or output file).
+func parseFFmpegArgs(_ text: String) -> (args: [String], ext: String?) {
+    var t = shellSplit(text)
+    if let f = t.first, (f as NSString).lastPathComponent == "ffmpeg" { t.removeFirst() }
+    var out: [String] = []
+    var ext: String?
+    var i = 0
+    while i < t.count {
+        let a = t[i]
+        if a == "-i" { i += 2; continue }
+        if a == "-y" || a == "-n" || a == "-hide_banner" || a == "-nostdin" { i += 1; continue }
+        // the last word is the output file when it looks like a file name
+        if i == t.count - 1, !a.hasPrefix("-"), !a.contains("="), Double(a) == nil {
+            let e = (a as NSString).pathExtension
+            if (2...5).contains(e.count), e.allSatisfy({ $0.isLetter || $0.isNumber }), e.first?.isLetter == true {
+                ext = e.lowercased(); i += 1; continue
+            }
+        }
+        out.append(a)
+        i += 1
+    }
+    return (out, ext)
+}
+
+/// One row of a video's format table.
+struct FormatRow: Identifiable {
+    enum Kind { case video, audio, both }
+    let id: String
+    let ext: String
+    let res: String
+    let fps: Int?
+    let vcodec: String
+    let acodec: String
+    let kbps: Int?
+    let size: Int64?
+    let note: String
+    let kind: Kind
+
+    init?(_ f: [String: Any]) {
+        guard let id = f["format_id"] as? String else { return nil }
+        let vc = (f["vcodec"] as? String) ?? "none", ac = (f["acodec"] as? String) ?? "none"
+        let note = (f["format_note"] as? String) ?? ""
+        if vc == "none" && ac == "none" { return nil }                 // storyboards and the like
+        if (f["protocol"] as? String)?.contains("mhtml") == true { return nil }
+        self.id = id
+        ext = (f["ext"] as? String) ?? ""
+        let w = (f["width"] as? NSNumber)?.intValue ?? 0, h = (f["height"] as? NSNumber)?.intValue ?? 0
+        res = vc == "none" ? L("אודיו", "audio") : (w > 0 && h > 0 ? "\(w)×\(h)" : ((f["resolution"] as? String) ?? ""))
+        fps = (f["fps"] as? NSNumber).map { Int($0.doubleValue.rounded()) }.flatMap { $0 > 0 ? $0 : nil }
+        vcodec = vc == "none" ? "" : vc.split(separator: ".").first.map(String.init) ?? vc
+        acodec = ac == "none" ? "" : ac.split(separator: ".").first.map(String.init) ?? ac
+        kbps = (f["tbr"] as? NSNumber).map { Int($0.doubleValue.rounded()) }
+        size = ((f["filesize"] as? NSNumber) ?? (f["filesize_approx"] as? NSNumber))?.int64Value
+        let hdr = (f["dynamic_range"] as? String).flatMap { $0 == "SDR" ? nil : $0 }
+        self.note = [note, hdr].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        kind = vc == "none" ? .audio : (ac == "none" ? .video : .both)
+    }
+}
+
 // MARK: - Models
 
 struct VideoInfo {
@@ -565,6 +918,7 @@ struct VideoInfo {
     let liveStatus: String?
     let hasAudio: Bool?
     let videoFormatCount: Int
+    var formatRows: [FormatRow] = []    // the full table, for the advanced format picker
     var clientStep = 0          // which way of asking YouTube produced this list
 
     var isLive: Bool { liveStatus == "is_live" }
@@ -612,6 +966,7 @@ struct VideoInfo {
         liveStatus = json["live_status"] as? String
         hasAudio = formats.isEmpty ? nil : formats.contains { (($0["acodec"] as? String) ?? "none") != "none" }
         videoFormatCount = count
+        formatRows = formats.compactMap(FormatRow.init)
     }
 
     /// A video listed inside a playlist: we know its name and link, not yet its formats.
@@ -785,6 +1140,7 @@ final class Job: ObservableObject, Identifiable {
     var qualityUncertain = false
     var nameSuffix = ""
     var dupCount = 0
+    var ffDone = false          // the ffmpeg step already ran for this file
     var log: [String] = []
 
     func note(_ s: String) {
@@ -887,7 +1243,19 @@ final class AppModel: ObservableObject {
     static var shared: AppModel?
 
     // input
-    @Published var url = "" { didSet { if url.trimmed != oldValue.trimmed { scheduleFetch() } } }
+    @Published var url = "" {
+        didSet {
+            guard url.trimmed != oldValue.trimmed else { return }
+            // a pasted yt-dlp command: its parameters go to Advanced, its link stays here
+            if let first = shellSplit(url).first, ["yt-dlp", "yt-dlp_macos", "youtube-dl"].contains((first as NSString).lastPathComponent) {
+                let c = splitCommand(url)
+                advText = c.params
+                url = c.link ?? ""
+                return
+            }
+            scheduleFetch()
+        }
+    }
     @Published var info: VideoInfo?
     @Published var fetching = false
     @Published var fetchError: String?
@@ -912,6 +1280,25 @@ final class AppModel: ObservableObject {
     enum AppUpdate: Equatable {
         case idle, checking, upToDate, available(String), installing, failed, installFailed(String)
     }
+    // advanced
+    @Published var showAdvanced = false
+    @Published var showFormats = false
+    @Published var advTab = 0
+    @Published var advValues: [String: String] = [:] { didSet { save("advValues", advValues) } }
+    @Published var advText = "" {
+        didSet {
+            save("advText", advText)
+            // a whole "yt-dlp … <link>" command: the link goes to the link field
+            let c = splitCommand(advText)
+            if let link = c.link { url = link; advText = c.params }
+        }
+    }
+    @Published var ffRecipe = "" { didSet { save("ffRecipe", ffRecipe) } }
+    @Published var ffCustom = "" { didSet { save("ffCustom", ffCustom) } }
+    @Published var ffExt = "" { didSet { save("ffExt", ffExt) } }
+    @Published var ffKeep = true { didSet { save("ffKeep", ffKeep) } }
+    @Published var ytdlpHistory: [SavedCommand] = [] { didSet { saveCommands("ytdlpHistory", ytdlpHistory) } }
+    @Published var ffHistory: [SavedCommand] = [] { didSet { saveCommands("ffHistory", ffHistory) } }
     @Published var playlist: PlaylistInfo?
     @Published var wholePlaylist = false
     private var playlistTask: Task<Void, Never>?
@@ -963,6 +1350,14 @@ final class AppModel: ObservableObject {
         wantThumb = d.bool(forKey: "wantThumb")
         wantInfo = d.bool(forKey: "wantInfo")
         embedMeta = d.object(forKey: "embedMeta") as? Bool ?? true
+        advValues = d.dictionary(forKey: "advValues") as? [String: String] ?? [:]
+        advText = d.string(forKey: "advText") ?? ""
+        ffRecipe = d.string(forKey: "ffRecipe") ?? ""
+        ffCustom = d.string(forKey: "ffCustom") ?? ""
+        ffExt = d.string(forKey: "ffExt") ?? ""
+        ffKeep = d.object(forKey: "ffKeep") as? Bool ?? true
+        ytdlpHistory = d.data(forKey: "ytdlpHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
+        ffHistory = d.data(forKey: "ffHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         AppModel.shared = self
     }
 
@@ -977,7 +1372,97 @@ final class AppModel: ObservableObject {
                                 subs: wantSubs, thumb: wantThumb, infoFile: wantInfo,
                                 maxH264: info?.maxH264 ?? 1080, videoMax: info?.maxHeight)
         o.embed = embedMeta
+        let x = ytdlpExtra.args
+        o.extra = x.isEmpty ? nil : x
+        o.ffmpeg = ffStep
         return o
+    }
+
+    // MARK: advanced
+
+    var ytdlpExtra: ExtraArgs {
+        var a: [String] = []
+        for o in ytdlpCatalog { if let v = advValues[o.id]?.trimmed, !v.isEmpty { a += o.build(v) } }
+        var r = parseYtdlpArgs(advText)
+        r.args = a + r.args
+        return r
+    }
+
+    var ffStep: FFStep? {
+        if ffRecipe == "custom" {
+            let p = parseFFmpegArgs(ffCustom)
+            guard !p.args.isEmpty else { return nil }
+            let e = ffExt.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return FFStep(args: p.args, ext: e.isEmpty ? (p.ext ?? "") : e.lowercased(), tag: "ffmpeg", keepOriginal: ffKeep)
+        }
+        guard let r = ffRecipes.first(where: { $0.id == ffRecipe }), let made = r.make(kind, audioFormat) else { return nil }
+        return FFStep(args: made.args, ext: made.ext, tag: r.tag, keepOriginal: ffKeep)
+    }
+
+    /// How many advanced things are switched on (shown on the button).
+    var advancedCount: Int {
+        advValues.values.filter { !$0.trimmed.isEmpty }.count
+            + (parseYtdlpArgs(advText).args.isEmpty ? 0 : 1)
+            + (ffStep == nil ? 0 : 1)
+    }
+
+    func resetAdvanced() {
+        advValues = [:]
+        advText = ""
+        ffRecipe = ""
+        ffCustom = ""
+        ffExt = ""
+    }
+
+    // remembered commands
+
+    private func saveCommands(_ key: String, _ list: [SavedCommand]) {
+        if let data = try? JSONEncoder().encode(list) { save(key, data) }
+    }
+
+    /// Pinned first, then the most recently used.
+    func sortedCommands(_ list: [SavedCommand]) -> [SavedCommand] {
+        list.sorted { ($0.pinned ? 1 : 0, $0.used) > ($1.pinned ? 1 : 0, $1.used) }
+    }
+
+    private func remember(_ text: String, ext: String = "", in list: inout [SavedCommand]) {
+        guard !text.isEmpty else { return }
+        if let i = list.firstIndex(where: { $0.text == text && $0.ext == ext }) {
+            list[i].used = Date()
+        } else {
+            list.append(SavedCommand(text: text, ext: ext))
+        }
+        // keep every pinned one and the 15 most recent others
+        let loose = list.filter { !$0.pinned }.sorted { $0.used > $1.used }
+        if loose.count > 15 { let drop = Set(loose.dropFirst(15).map(\.id)); list.removeAll { drop.contains($0.id) } }
+    }
+
+    /// Called when a download starts with commands typed in the advanced fields.
+    func rememberCommands() {
+        let y = parseYtdlpArgs(advText).args
+        if !y.isEmpty { remember(shellJoin(y), in: &ytdlpHistory) }
+        if ffRecipe == "custom", let step = ffStep { remember(shellJoin(step.args), ext: step.ext, in: &ffHistory) }
+    }
+
+    func useCommand(_ c: SavedCommand, ffmpeg: Bool) {
+        if ffmpeg { ffCustom = c.text; ffExt = c.ext; ffRecipe = "custom" } else { advText = c.text }
+    }
+
+    func togglePin(_ c: SavedCommand, ffmpeg: Bool) {
+        if ffmpeg { if let i = ffHistory.firstIndex(of: c) { ffHistory[i].pinned.toggle() } }
+        else if let i = ytdlpHistory.firstIndex(of: c) { ytdlpHistory[i].pinned.toggle() }
+    }
+
+    func forget(_ c: SavedCommand, ffmpeg: Bool) {
+        if ffmpeg { ffHistory.removeAll { $0.id == c.id } } else { ytdlpHistory.removeAll { $0.id == c.id } }
+    }
+
+    func advString(_ id: String) -> Binding<String> {
+        Binding(get: { self.advValues[id] ?? "" }, set: { self.advValues[id] = $0.isEmpty ? nil : $0 })
+    }
+
+    func advBool(_ id: String) -> Binding<Bool> {
+        Binding(get: { self.advValues[id] == "1" }, set: { self.advValues[id] = $0 ? "1" : nil })
     }
 
     /// Codecs to offer: the ones this video really has (all three before it loads).
@@ -1041,8 +1526,32 @@ final class AppModel: ObservableObject {
             if let v = env["YTD_RES"].flatMap({ Int($0) }) { maxHeight = v }
             if let v = env["YTD_COOKIES"] { cookiesBrowser = v }
             if let v = env["YTD_OUT"] { outputDir = v }
+            if let v = env["YTD_ADVTEXT"] { advText = v }
+            if let v = env["YTD_URLTEXT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared?.url = v } }
+            if let v = env["YTD_ADVVALUES"], let d = try? JSONSerialization.jsonObject(with: Data(v.utf8)) as? [String: String] { advValues = d }
+            if let v = env["YTD_FF"] { ffRecipe = v }
+            if let v = env["YTD_FFCUSTOM"] { ffCustom = v }
+            if let v = env["YTD_FFEXT"] { ffExt = v }
+            if env["YTD_FFDROP"] != nil { ffKeep = false }
+            if let v = env["YTD_ADVINLINE"] { advTab = Int(v) ?? 0 }
+            if env["YTD_FAKEHISTORY"] != nil {
+                ytdlpHistory = [SavedCommand(text: "--sponsorblock-remove all --embed-chapters", pinned: true),
+                                SavedCommand(text: "-f 137+140 --merge-output-format mkv")]
+                ffHistory = [SavedCommand(text: "-vf hflip -c:a copy", ext: "mov")]
+            }
             if env["YTD_SELFTEST"] != nil {
                 var out = "SELFTEST\n"
+                for raw in ["yt-dlp -f 'bv*+ba' --embed-chapters https://youtu.be/abc", "--proxy http://1.2.3.4:8080 -r 5M https://youtu.be/x",
+                            "yt-dlp -q --print title -o \"%(title)s.%(ext)s\" --sponsorblock-remove sponsor “https://youtu.be/q”",
+                            "yt-dlp \\\n  -x --audio-format mp3 \\\n  https://youtu.be/z", "—embed-subs --sub-langs he,en"] {
+                    let r = parseYtdlpArgs(raw)
+                    out += "  YT [\(raw)] → args=\(r.args) removed=\(r.removed) link=\(r.link ?? "nil")\n"
+                }
+                for raw in ["ffmpeg -y -i in.mp4 -vf hflip -c:a copy out.mov", "-c:v libx264 -crf 18", "-vf \"scale=1280:-2,fps=30\" -b:v 4M x.webm",
+                            "-ss 10 -t 5 -c copy clip.mp4", "-q:a 0.5"] {
+                    let r = parseFFmpegArgs(raw)
+                    out += "  FF [\(raw)] → args=\(r.args) ext=\(r.ext ?? "nil")\n"
+                }
                 for raw in ["https://youtu.be/abc?t=5", "look at this https://www.youtube.com/watch?v=abc, nice",
                             "youtube.com/watch?v=abc", "www.youtube.com/shorts/xyz", "https://www.youtube.com/@Blender",
                             "https://www.youtube.com/@Blender/", "https://www.youtube.com/channel/UC123",
@@ -1136,10 +1645,12 @@ final class AppModel: ObservableObject {
             }
             for (i, delay) in [3.0, 11.0, 20.0, 45.0].enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    guard let v = NSApp.windows.first(where: { $0.isVisible && $0.frame.height > 200 })?.contentView,
-                          let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
-                    v.cacheDisplay(in: v.bounds, to: rep)
-                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(prefix)\(i).png"))
+                    let main = NSApp.windows.first(where: { $0.isVisible && $0.frame.height > 200 && $0.sheetParent == nil })
+                    for (w, suffix) in [(main, ""), (main?.attachedSheet, "s")] {
+                        guard let v = w?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+                        v.cacheDisplay(in: v.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(prefix)\(i)\(suffix).png"))
+                    }
                 }
             }
         }
@@ -1557,6 +2068,7 @@ final class AppModel: ObservableObject {
 
     func startDownload() {
         guard canDownload else { return }
+        rememberCommands()
         if downloadsPlaylist, let pl = playlist {
             pendingDownload = false
             if pl.entries.count > 50 {
@@ -1786,6 +2298,8 @@ final class AppModel: ObservableObject {
                  "--print", "before_dl:BASE|%(filename)s",
                  "--print", "after_move:FINAL|%(filepath)s"]
         if let ff = Tools.find("ffmpeg") { a += ["--ffmpeg-location", ff] }
+        // where relative names land (a parameter's own "-o", files per chapter…)
+        a += ["-P", outputDir + (job.folder.map { "/" + $0 } ?? "")]
         if !job.fix.noCookies { a += cookieArgs }
         switch job.fix.extractStep {
         case 1: a += ["--extractor-args", "youtube:player_client=web_embedded"]
@@ -1806,7 +2320,9 @@ final class AppModel: ObservableObject {
         let suffix = job.rangeFileLabel.map { " [\($0.replacingOccurrences(of: "%", with: "%%"))]" } ?? ""
         // File name ends with what was downloaded, e.g. "[1080p60 H264]" or "[MP3]"
         let tag: String
-        if job.opts.kind == .audio {
+        if job.opts.overridesFormat {
+            tag = " [%(height&{}p |)s%(format_id)s]"         // the streams the user picked, e.g. "[1080p 137+140]"
+        } else if job.opts.kind == .audio {
             tag = " [\(job.opts.audioFormat.rawValue.uppercased())]"
         } else {
             let c = (job.opts.exactCut || job.opts.codec == .h264) ? "H264" : job.opts.codec.title
@@ -1824,7 +2340,12 @@ final class AppModel: ObservableObject {
         } else {
             a += ["-o", "\(dir)/\(num)\(name).%(ext)s"]
         }
+        let extra = job.opts.extra ?? []
+        if extra.contains("--split-chapters"), !extra.contains(where: { $0.hasPrefix("chapter:") }) {
+            a += ["-o", "chapter:\(dir)/\(num)\(title) - %(section_number)02d %(section_title).80B.%(ext)s"]
+        }
         a += faultArgs(attempt)
+        a += extra                  // last, so they win over the app's own choices
         return a + [job.info.url]
     }
 
@@ -1889,7 +2410,7 @@ final class AppModel: ObservableObject {
     /// stop right here (before wasting the download) and try to get the real thing.
     private func checkSelectedQuality(_ line: String, _ job: Job) {
         let p = line.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
-        guard p.count == 4, job.opts.kind == .video, let h = Int(p[1]), h > 0 else { return }
+        guard p.count == 4, job.opts.kind == .video, !job.opts.overridesFormat, let h = Int(p[1]), h > 0 else { return }
         let w = Int(p[2]) ?? 0
         let sel = w > 0 ? min(w, h) : h
         job.selectedRes = sel
@@ -1976,7 +2497,9 @@ final class AppModel: ObservableObject {
         guard let p = await probeMedia(out) else { return .corrupt }
         // a file with this exact name was already there: is it really this video?
         if existed, let src = p.source, let id = job.info.id, !id.isEmpty, !src.contains(id) { return .otherVideo }
-        if job.opts.kind == .video {
+        if job.opts.overridesFormat {
+            if !p.hasVideo && !p.hasAudio { return .corrupt }     // the user picked the streams; any real media is fine
+        } else if job.opts.kind == .video {
             if !p.hasVideo && job.info.maxHeight != nil { return .noVideo }
             if !p.hasAudio && job.info.hasAudio == true { return .noAudio }
         } else if !p.hasAudio {
@@ -1984,7 +2507,7 @@ final class AppModel: ObservableObject {
         }
         var want = expectedDuration(job)
         if ProcessInfo.processInfo.environment["YTD_FAULT"] == "truncated", job.fix.validationTries == 0, let w = want { want = w + 60 }
-        if !job.info.isLive, let want, let got = p.duration, got < want - max(2.5, want * 0.02) {
+        if !job.info.isLive, !job.opts.changesLength, let want, let got = p.duration, got < want - max(2.5, want * 0.02) {
             return .truncated(got: got, want: want)
         }
         return .ok
@@ -2142,6 +2665,7 @@ final class AppModel: ObservableObject {
 
     private func run(_ job: Job) async {
         job.state = .running
+        job.ffDone = false
         job.progress = nil
         job.warning = false
         job.alreadyExisted = false
@@ -2197,6 +2721,13 @@ final class AppModel: ObservableObject {
                 .filter { !$0.hasPrefix("POST|") && !$0.contains("Unknown codec") }.joined(separator: "\n")
             if !err.isEmpty { lastError = err }
             job.note("exit code \(r.status)")
+            // a mistake in the advanced parameters won't fix itself by retrying: say which one
+            if r.status != 0, !(job.opts.extra ?? []).isEmpty,
+               let bad = err.split(separator: "\n").first(where: { $0.contains("yt-dlp: error:") || $0.contains("Unsafe conversion")
+                                                                    || $0.contains("Invalid format specification") || $0.contains("Requested format is not available") }) {
+                fail(job, L("yt-dlp לא קיבל את הפרמטרים המתקדמים: \(bad)", "yt-dlp rejected the advanced parameters: \(bad)"))
+                return
+            }
 
             if job.cancelRequested {
                 // stopping a live recording keeps what was recorded so far
@@ -2423,6 +2954,16 @@ final class AppModel: ObservableObject {
     }
 
     private func finish(_ job: Job, note: String?, warning: Bool = false) {
+        // the advanced ffmpeg step runs on the finished file first
+        if let step = job.opts.ffmpeg, !job.ffDone, !job.alreadyExisted, let input = job.output {
+            job.ffDone = true
+            job.state = .processing
+            Task {
+                let (n, w) = await runFFmpeg(job, step, input)
+                finish(job, note: n ?? note, warning: w || warning)
+            }
+            return
+        }
         job.state = .done
         job.progress = 1
         job.warning = warning
@@ -2438,6 +2979,47 @@ final class AppModel: ObservableObject {
         saveHistory()
         debugReport(job)
         notify(L("ההורדה הושלמה", "Download complete"), job.info.title)
+    }
+
+    /// Runs the ffmpeg step. Returns a note to show and whether it's a warning; the original stays if anything fails.
+    private func runFFmpeg(_ job: Job, _ step: FFStep, _ input: String) async -> (String?, Bool) {
+        guard let ff = Tools.find("ffmpeg") else { return (L("ffmpeg לא נמצא. נשמר הקובץ המקורי.", "ffmpeg not found. The original file was kept."), true) }
+        let base = (input as NSString).deletingPathExtension
+        let ext = step.ext.isEmpty ? (input as NSString).pathExtension : step.ext
+        var out = "\(base) [\(step.tag)].\(ext)"
+        var n = 2
+        while FileManager.default.fileExists(atPath: out) { out = "\(base) [\(step.tag)] (\(n)).\(ext)"; n += 1 }
+        let duration = (await probeMedia(input))?.duration ?? expectedDuration(job)
+        job.detail = L("מעבד עם ffmpeg…", "Processing with ffmpeg…")
+        job.progress = nil
+        job.note("ffmpeg: " + shellJoin(step.args) + " → " + out)
+        var lastErr = ""
+        let r = await runProcess(ff, ["-hide_banner", "-nostdin", "-y", "-i", input] + step.args + ["-progress", "pipe:1", "-nostats", out],
+                                 started: { p in DispatchQueue.main.async { job.process = p } },
+                                 onLine: { line, isErr in
+                                     if isErr { if !line.trimmed.isEmpty { lastErr = line }; return }
+                                     guard line.hasPrefix("out_time_us="), let us = Double(line.dropFirst(12)), let d = duration, d > 0 else { return }
+                                     DispatchQueue.main.async {
+                                         job.progress = min(1, us / 1_000_000 / d)
+                                         job.detail = L("מעבד עם ffmpeg · \(Int(min(1, us / 1_000_000 / d) * 100))%", "Processing with ffmpeg · \(Int(min(1, us / 1_000_000 / d) * 100))%")
+                                     }
+                                 })
+        job.process = nil
+        let size = ((try? FileManager.default.attributesOfItem(atPath: out))?[.size] as? NSNumber)?.int64Value ?? 0
+        if job.cancelRequested || r.status != 0 || size < 512 {
+            try? FileManager.default.removeItem(atPath: out)
+            job.note("ffmpeg failed (\(r.status)): \(lastErr)")
+            if job.cancelRequested {
+                job.cancelRequested = false
+                return (L("העיבוד בוטל. נשמר הקובץ המקורי.", "Processing cancelled. The original file was kept."), true)
+            }
+            return (L("העיבוד ב-ffmpeg נכשל, נשמר הקובץ המקורי: \(lastErr)", "ffmpeg processing failed, the original file was kept: \(lastErr)"), true)
+        }
+        if !step.keepOriginal {
+            try? FileManager.default.trashItem(at: URL(fileURLWithPath: input), resultingItemURL: nil)
+        }
+        job.output = out
+        return (nil, false)
     }
 
     // MARK: helpers
@@ -2500,6 +3082,9 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if ProcessInfo.processInfo.environment["YTD_ADVINLINE"] != nil {
+                AdvancedView()      // test runs: the panel in the main window, where snapshots can see it
+            } else {
             if !m.missing.isEmpty { MissingToolsBanner() }
             InputSection()
                 .padding(.horizontal, 28)
@@ -2508,6 +3093,7 @@ struct ContentView: View {
             Divider()
             DownloadsList()
             FooterBar()
+            }
         }
         .frame(minWidth: 660, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -2517,6 +3103,7 @@ struct ContentView: View {
             return true
         }
         .onAppear { m.onLaunch() }
+        .sheet(isPresented: $m.showAdvanced) { AdvancedView().environmentObject(m) }
     }
 }
 
@@ -2822,6 +3409,12 @@ struct ControlsRow: View {
                 Toggle(isOn: $m.useRanges) { Label(L("רק קטע", "Clip only"), systemImage: "scissors") }
                     .help(L("הורד רק קטע מהסרטון", "Download only part of the video"))
                     .disabled(m.downloadsPlaylist || m.info?.isLive == true)
+                // lit while advanced parameters are on, so they're never forgotten
+                Toggle(isOn: Binding(get: { m.advancedCount > 0 }, set: { _ in m.showAdvanced = true })) {
+                    Label(m.advancedCount > 0 ? L("מתקדם · \(m.advancedCount)", "Advanced · \(m.advancedCount)") : L("מתקדם", "Advanced"),
+                          systemImage: "slider.horizontal.3")
+                }
+                .help(L("פרמטרים של yt-dlp ועיבוד ב-ffmpeg", "yt-dlp parameters and ffmpeg processing"))
             }
             .toggleStyle(.button)
         }
@@ -3285,6 +3878,340 @@ extension SettingsView {
             Label(L("הבדיקה נכשלה. יש חיבור לאינטרנט?", "Couldn't check. Are you online?"),
                   systemImage: "wifi.slash").foregroundStyle(.orange)
         }
+    }
+}
+
+// MARK: - Advanced panel
+
+struct AdvancedView: View {
+    @EnvironmentObject var m: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $m.advTab) {
+                Text("yt-dlp").tag(0)
+                Text("ffmpeg").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 260)
+            .padding(.vertical, 14)
+            Divider()
+            ScrollView {
+                Group {
+                    if m.advTab == 0 { YtdlpPane() } else { FFmpegPane() }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            HStack {
+                Button(L("אפס הכול", "Reset all")) { m.resetAdvanced() }
+                    .disabled(m.advancedCount == 0)
+                Spacer()
+                Button(L("סיום", "Done")) { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+        }
+        .frame(width: 700, height: 660)
+        .environment(\.layoutDirection, m.isRTL ? .rightToLeft : .leftToRight)
+    }
+}
+
+/// Monospaced, always left-to-right: commands read wrong when mirrored.
+struct CodeText: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(.callout, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            .environment(\.layoutDirection, .leftToRight)
+    }
+}
+
+struct YtdlpPane: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Text(L("הפרמטרים האלה נוספים לכל הורדה, מעל מה שנבחר במסך הראשי.",
+                   "These parameters are added to every download, on top of what's chosen on the main screen."))
+                .foregroundStyle(.secondary)
+
+            ForEach(ProcessInfo.processInfo.environment["YTD_ADVCOMPACT"] == nil ? Array(advSections.indices) : [], id: \.self) { s in
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(L(advSections[s].0, advSections[s].1)).font(.headline)
+                    ForEach(ytdlpCatalog.filter { $0.section == s }) { AdvRow(o: $0) }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L("פרמטרים נוספים", "More parameters")).font(.headline)
+                Text(L("כל פרמטר של yt-dlp, או פקודה שלמה שהעתקת. קישור שבתוך הפקודה עובר לשורת הקישור.",
+                       "Any yt-dlp parameter, or a whole command you copied. A link inside the command moves to the link field."))
+                    .font(.callout).foregroundStyle(.secondary)
+                TextField("--embed-metadata --limit-rate 5M", text: $m.advText, axis: .vertical)
+                    .font(.system(.body, design: .monospaced))
+                    .lineLimit(2...6)
+                    .textFieldStyle(.roundedBorder)
+                    .environment(\.layoutDirection, .leftToRight)
+                CommandHistory(list: m.ytdlpHistory, ffmpeg: false)
+                Link(L("כל הפרמטרים של yt-dlp ↗", "All yt-dlp parameters ↗"),
+                     destination: URL(string: "https://github.com/yt-dlp/yt-dlp#usage-and-options")!)
+                    .font(.callout)
+            }
+
+            let x = m.ytdlpExtra
+            if !x.removed.isEmpty {
+                Label(L("הושמטו כי האפליקציה מנהלת אותם בעצמה: \u{2066}\(x.removed.joined(separator: " "))\u{2069}",
+                        "Left out because the app handles them itself: \(x.removed.joined(separator: " "))"),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+            if !x.args.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("מה שיתווסף לפקודה", "Added to the command")).font(.headline)
+                    CodeText(text: "yt-dlp … " + shellJoin(x.args))
+                }
+            }
+        }
+    }
+}
+
+struct AdvRow: View {
+    let o: AdvOption
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(o.title).fontWeight(.medium)
+                Text(o.help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(o.flags).font(.caption.monospaced()).foregroundStyle(.tertiary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            Spacer(minLength: 12)
+            control
+        }
+    }
+
+    @ViewBuilder private var control: some View {
+        switch o.kind {
+        case .toggle:
+            Toggle("", isOn: m.advBool(o.id)).toggleStyle(.switch).labelsHidden()
+        case .text(let placeholder):
+            HStack(spacing: 8) {
+                if o.id == "format", let rows = m.info?.formatRows, !rows.isEmpty {
+                    Button(L("בחר מהסרטון…", "Choose…")) { m.showFormats = true }
+                        .popover(isPresented: $m.showFormats) {
+                            FormatPicker(rows: rows, value: m.advString("format"))
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+                }
+                TextField(placeholder, text: m.advString(o.id))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(width: 170)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+        case .choice(let options):
+            Picker("", selection: m.advString(o.id)) {
+                Text(L("רגיל", "Default")).tag("")
+                ForEach(options, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .frame(width: 120)
+        }
+    }
+}
+
+/// The video's real formats; click a video row and an audio row (or one row that has both).
+struct FormatPicker: View {
+    let rows: [FormatRow]
+    @Binding var value: String
+
+    private var chosen: Set<String> { Set(value.split(separator: "+").map(String.init)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(L("לחץ על שורת וידאו ועל שורת אודיו. הן יתחברו לקובץ אחד.",
+                   "Click a video row and an audio row. They'll be joined into one file."))
+                .font(.callout).foregroundStyle(.secondary).padding(12)
+            ScrollView {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
+                    GridRow {
+                        ForEach(["ID", "", L("רזולוציה", "Resolution"), "FPS", L("וידאו", "Video"), L("אודיו", "Audio"),
+                                 "kbps", L("גודל", "Size"), ""], id: \.self) { Text($0).font(.caption.weight(.semibold)) }
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+                    ForEach(rows.reversed()) { r in
+                        GridRow {
+                            Text(r.id).fontWeight(.semibold)
+                            Text(r.ext)
+                            Text(r.res)
+                            Text(r.fps.map(String.init) ?? "")
+                            Text(r.vcodec)
+                            Text(r.acodec)
+                            Text(r.kbps.map(String.init) ?? "")
+                            Text(r.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "")
+                            Text(r.note).foregroundStyle(.secondary)
+                        }
+                        .font(.system(.callout, design: .monospaced))
+                        .padding(.vertical, 5)
+                        .background(chosen.contains(r.id) ? Color.accentColor.opacity(0.22) : Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { pick(r) }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .frame(width: 720, height: 420)
+    }
+
+    private func pick(_ r: FormatRow) {
+        if r.kind == .both { value = chosen.contains(r.id) ? "" : r.id; return }
+        let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var video = value.split(separator: "+").map(String.init).first { byId[$0]?.kind == .video }
+        var audio = value.split(separator: "+").map(String.init).first { byId[$0]?.kind == .audio }
+        if r.kind == .video { video = video == r.id ? nil : r.id } else { audio = audio == r.id ? nil : r.id }
+        value = [video, audio].compactMap { $0 }.joined(separator: "+")
+    }
+}
+
+struct FFmpegPane: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(L("כשההורדה מסתיימת, ffmpeg מעבד את הקובץ ושומר אותו כקובץ חדש לידו.",
+                   "When the download finishes, ffmpeg processes the file and saves the result as a new file next to it."))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 8) {
+                RecipeCard(title: L("בלי עיבוד", "No processing"), help: L("הקובץ נשמר כמו שירד.", "The file is kept as downloaded."),
+                           selected: m.ffRecipe.isEmpty) { m.ffRecipe = "" }
+                ForEach(ffRecipes.filter { $0.make(m.kind, m.audioFormat) != nil && ProcessInfo.processInfo.environment["YTD_ADVCOMPACT"] == nil }) { r in
+                    RecipeCard(title: r.title, help: r.help, selected: m.ffRecipe == r.id) { m.ffRecipe = r.id }
+                }
+                RecipeCard(title: L("פקודה משלך", "Your own command"),
+                           help: L("כל מה ש-ffmpeg יודע לעשות: פילטרים, קודקים, חיתוך, מיפוי ערוצים.",
+                                   "Anything ffmpeg can do: filters, codecs, trimming, stream mapping."),
+                           selected: m.ffRecipe == "custom") { m.ffRecipe = "custom" }
+            }
+
+            if m.ffRecipe == "custom" {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("הפרמטרים שבין הקובץ שירד לקובץ החדש. אפשר גם להדביק פקודה שלמה: הקלט והפלט יוחלפו לבד.",
+                           "The parameters between the downloaded file and the new one. You can also paste a whole command: its input and output are replaced automatically."))
+                        .font(.callout).foregroundStyle(.secondary)
+                    TextField("-vf hflip -c:v h264_videotoolbox -q:v 60 -c:a copy", text: $m.ffCustom, axis: .vertical)
+                        .font(.system(.body, design: .monospaced))
+                        .lineLimit(2...6)
+                        .textFieldStyle(.roundedBorder)
+                        .environment(\.layoutDirection, .leftToRight)
+                    CommandHistory(list: m.ffHistory, ffmpeg: true)
+                    HStack(spacing: 10) {
+                        Text(L("סוג הקובץ החדש", "New file type"))
+                        TextField(L("כמו המקור", "Same as source"), text: $m.ffExt)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 120)
+                            .environment(\.layoutDirection, .leftToRight)
+                        Spacer()
+                        Link(L("התיעוד של ffmpeg ↗", "ffmpeg documentation ↗"),
+                             destination: URL(string: "https://ffmpeg.org/ffmpeg.html")!)
+                    }
+                    .font(.callout)
+                }
+            }
+
+            if !m.ffRecipe.isEmpty {
+                Toggle(L("שמור גם את הקובץ המקורי", "Also keep the original file"), isOn: $m.ffKeep)
+                if let step = m.ffStep {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L("הפקודה שתרוץ", "The command that will run")).font(.headline)
+                        CodeText(text: "ffmpeg -i 'video.mp4' \(shellJoin(step.args)) 'video [\(step.tag)].\(step.ext.isEmpty ? "mp4" : step.ext)'")
+                    }
+                } else if m.ffRecipe == "custom" {
+                    Text(L("כתוב פרמטרים כדי להפעיל.", "Type some parameters to turn this on.")).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// Recent and pinned commands under a command field: click to use, pin to keep on top, x to forget.
+struct CommandHistory: View {
+    let list: [SavedCommand]
+    let ffmpeg: Bool
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        if !list.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L("פקודות אחרונות", "Recent commands")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(m.sortedCommands(list)) { c in
+                    HStack(spacing: 8) {
+                        Button { m.useCommand(c, ffmpeg: ffmpeg) } label: {
+                            HStack(spacing: 6) {
+                                Text(c.text).lineLimit(1).truncationMode(.middle)
+                                if !c.ext.isEmpty { Text("→ .\(c.ext)").foregroundStyle(.secondary) }
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(.callout, design: .monospaced))
+                            .environment(\.layoutDirection, .leftToRight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("השתמש בפקודה הזו", "Use this command"))
+                        Button { m.togglePin(c, ffmpeg: ffmpeg) } label: { Image(systemName: c.pinned ? "pin.fill" : "pin") }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(c.pinned ? Color.accentColor : .secondary)
+                            .help(c.pinned ? L("בטל הצמדה", "Unpin") : L("הצמד למעלה", "Pin to the top"))
+                        Button { m.forget(c, ffmpeg: ffmpeg) } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help(L("מחק מההיסטוריה", "Remove from history"))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(c.pinned ? 0.07 : 0.035)))
+                }
+            }
+        }
+    }
+}
+
+struct RecipeCard: View {
+    let title: String
+    let help: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).fontWeight(.medium)
+                    Text(help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

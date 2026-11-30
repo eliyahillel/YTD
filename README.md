@@ -26,6 +26,8 @@ Update with `brew upgrade`. Requires macOS 14 or later on Apple silicon.
 - Clips by time range or chapter, whole playlists into a numbered folder
 - Live stream recording, download history, duplicate detection
 - Automatic recovery from network drops, YouTube blocks, broken files and stalls
+- Advanced: any yt-dlp parameter (or paste a whole command), a visual format picker, and ffmpeg processing after the download (ProRes, HEVC, loudness, GIF, or your own command), with recent and pinned commands
+- Updates itself through Homebrew from inside the app
 
 ## Build from source
 
