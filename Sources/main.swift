@@ -1,5 +1,5 @@
-// YT Downloader — native macOS front-end for yt-dlp
-// Build: ./build.sh  (installs to ~/Applications/YT Downloader.app)
+// YTD — native macOS front-end for yt-dlp
+// Build: ./build.sh  (installs to ~/Applications/YTD.app)
 
 import SwiftUI
 import AppKit
@@ -1621,8 +1621,10 @@ final class AppModel: ObservableObject {
         let env = ProcessInfo.processInfo.environment
         if let p = env["YTD_HISTORY"] { return URL(fileURLWithPath: p) }
         if env["YTD_SNAPSHOT"] != nil { return nil }       // test runs never touch the real history
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("YT Downloader", isDirectory: true)
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = support.appendingPathComponent("YTD", isDirectory: true)
+        let old = support.appendingPathComponent("YT Downloader", isDirectory: true)   // name before 1.0.1
+        if !FileManager.default.fileExists(atPath: dir.path) { try? FileManager.default.moveItem(at: old, to: dir) }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("history.json")
     }
@@ -2036,7 +2038,7 @@ final class AppModel: ObservableObject {
     /// Everything needed to understand a failure, for pasting into a message.
     func copyDetails(_ job: Job) {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
-        let head = ["YT Downloader · yt-dlp \(version) · macOS \(os)", "URL: \(job.info.url)",
+        let head = ["YTD · yt-dlp \(version) · macOS \(os)", "URL: \(job.info.url)",
                     "Options: \(job.subtitle)", "Status: \(job.detail)", ""]
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString((head + job.log).joined(separator: "\n"), forType: .string)
@@ -3137,12 +3139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct YTDownloaderApp: App {
+struct YTDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        Window("YT Downloader", id: "main") {
+        Window("YTD", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .environment(\.layoutDirection, model.isRTL ? .rightToLeft : .leftToRight)

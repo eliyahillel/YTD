@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds "YT Downloader.app" and installs it into ~/Applications,
+# Builds "YTD.app" and installs it into ~/Applications,
 # or into another folder:  ./build.sh --dest <folder>   (used by the Homebrew formula)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -7,13 +7,13 @@ cd "$(dirname "$0")"
 DEST="$HOME/Applications"
 [[ "${1:-}" == "--dest" ]] && DEST="${2:?folder missing}"
 VERSION="$(cat VERSION)"
-APP="$DEST/YT Downloader.app"
+APP="$DEST/YTD.app"
 B=build
 rm -rf "$B"; mkdir -p "$B/AppIcon.iconset"
 
 echo "→ Compiling app"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macos14.0 \
-    Sources/main.swift -o "$B/YTDownloader"
+    Sources/main.swift -o "$B/YTD"
 
 echo "→ Drawing icon"
 swiftc -swift-version 5 -O Sources/makeicon.swift -o "$B/makeicon"
@@ -27,17 +27,17 @@ iconutil -c icns "$B/AppIcon.iconset" -o "$B/AppIcon.icns"
 echo "→ Installing to $APP"
 rm -rf "${APP:?}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$B/YTDownloader" "$APP/Contents/MacOS/"
+cp "$B/YTD" "$APP/Contents/MacOS/"
 cp "$B/AppIcon.icns" "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>YT Downloader</string>
-    <key>CFBundleDisplayName</key><string>YT Downloader</string>
+    <key>CFBundleName</key><string>YTD</string>
+    <key>CFBundleDisplayName</key><string>YTD</string>
     <key>CFBundleIdentifier</key><string>local.ytdownloader</string>
-    <key>CFBundleExecutable</key><string>YTDownloader</string>
+    <key>CFBundleExecutable</key><string>YTD</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
