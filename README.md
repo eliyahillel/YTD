@@ -8,16 +8,22 @@ A native macOS app for downloading YouTube videos and audio, built on
 ## Install
 
 ```bash
-brew install eliyahillel/tap/ytd
+brew install --cask eliyahillel/tap/ytd
 ```
 
-Then open it with `ytd`, or add it to your Applications folder once:
+YTD lands in your Applications folder. It isn't signed by Apple, so the first time you open it
+macOS blocks it: go to **System Settings → Privacy & Security**, scroll down and click
+**Open Anyway** next to YTD.
+
+Update from the button inside the app, or with `brew upgrade`. Requires macOS 14 or later on Apple silicon.
+
+<details><summary>Build from source instead (no Settings approval needed)</summary>
 
 ```bash
+brew install --formula eliyahillel/tap/ytd
 ln -sf "$(brew --prefix)/opt/ytd/YTD.app" ~/Applications/
 ```
-
-Update with `brew upgrade`. Requires macOS 14 or later on Apple silicon.
+</details>
 
 ## Features
 

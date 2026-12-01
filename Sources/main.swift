@@ -443,7 +443,7 @@ enum AudioFormat: String, CaseIterable, Codable {
     var title: String {
         switch self {
         case .mp3: return "MP3"
-        case .m4a: return L("M4A (AAC מקורי, בלי המרה)", "M4A (original AAC, no conversion)")
+        case .m4a: return L("M4A (מקורי)", "M4A (original)")
         }
     }
 }
@@ -2108,10 +2108,19 @@ final class AppModel: ObservableObject {
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
     }
 
-    /// Installed with `brew install eliyahillel/tap/ytd` (so the update button can do it in place).
-    var brewInstalled: Bool {
-        Bundle.main.bundleURL.resolvingSymlinksInPath().path.contains("/Cellar/ytd/")
+    enum BrewKind { case formula, cask }
+    /// How Homebrew installed this copy, if it did (so the update button can update it in place):
+    /// the cask puts the ready-made app in /Applications, the older formula built it inside the Cellar.
+    var brewKind: BrewKind? {
+        let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        if path.contains("/Cellar/ytd/") { return .formula }
+        if path == "/Applications/YTD.app", let brew = Tools.find("brew") {
+            let prefix = ((brew as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            if FileManager.default.fileExists(atPath: prefix + "/Caskroom/ytd") { return .cask }
+        }
+        return nil
     }
+    var brewInstalled: Bool { brewKind != nil }
 
     /// "1.0.10" is newer than "1.0.9".
     static func isNewer(_ a: String, than b: String) -> Bool {
@@ -2146,7 +2155,7 @@ final class AppModel: ObservableObject {
     /// Homebrew copy: upgrade in place and relaunch. Any other copy: open the project page.
     func installAppUpdate() {
         guard case .available = appUpdate else { return }
-        guard brewInstalled, let brew = Tools.find("brew") else {
+        guard let kind = brewKind, let brew = Tools.find("brew") else {
             if let u = URL(string: "https://github.com/\(Self.appRepo)") { NSWorkspace.shared.open(u) }
             return
         }
@@ -2154,9 +2163,10 @@ final class AppModel: ObservableObject {
         Task {
             while hasActive { try? await Task.sleep(nanoseconds: 2_000_000_000) }   // let downloads finish first
             _ = await runProcess(brew, ["update", "--quiet"])
-            let r = await runProcess(brew, ["upgrade", "eliyahillel/tap/ytd"])
+            let r = await runProcess(brew, kind == .cask ? ["upgrade", "--cask", "eliyahillel/tap/ytd"]
+                                                         : ["upgrade", "--formula", "eliyahillel/tap/ytd"])
             let prefix = ((brew as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
-            let app = prefix + "/opt/ytd/YTD.app"
+            let app = kind == .cask ? "/Applications/YTD.app" : prefix + "/opt/ytd/YTD.app"
             let plist = NSDictionary(contentsOfFile: app + "/Contents/Info.plist")
             let now = plist?["CFBundleShortVersionString"] as? String ?? ""
             guard Self.isNewer(now, than: appVersion) else {
@@ -2164,6 +2174,9 @@ final class AppModel: ObservableObject {
                 appUpdate = .installFailed(why ?? L("Homebrew לא התקין את הגרסה החדשה", "Homebrew didn't install the new version"))
                 return
             }
+            // The user already approved YTD once and asked for this update from inside it (their choice, 2026-12-01):
+            // don't make macOS ask "Open Anyway" again for every new version.
+            if kind == .cask { _ = await runProcess("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app]) }
             // reopen the new copy a moment after this one quits
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -3501,6 +3514,8 @@ struct ContentView: View {
         VStack(spacing: 0) {
             if ProcessInfo.processInfo.environment["YTD_ADVINLINE"] != nil {
                 AdvancedView()      // test runs: the panel in the main window, where snapshots can see it
+            } else if ProcessInfo.processInfo.environment["YTD_SETTINGSINLINE"] != nil {
+                SettingsView()      // test runs: the settings window's content, where snapshots can see it
             } else {
             if !m.missing.isEmpty { MissingToolsBanner() }
             InputSection()
@@ -3546,10 +3561,14 @@ struct MissingToolsBanner: View {
 }
 
 /// Soft rounded panel used for the preview, clip editor and download rows.
-/// One set of measures for the whole window: controls are capsules, surfaces share two corner sizes.
+/// One set of measures for both windows: softly rounded, never full capsules.
+/// Matches the system controls and grouped sections of the settings window.
 enum UI {
-    static let card: CGFloat = 14      // cards, panels, banners
-    static let small: CGFloat = 10     // thumbnails, code, list rows
+    static let control: CGFloat = 7    // buttons, pills, chips, the Video/Audio switch
+    static let field: CGFloat = 12     // the link field = control + its 5pt inset, so the button sits concentric
+    static let card: CGFloat = 10      // cards, panels, banners (like the settings sections)
+    static let small: CGFloat = 8      // thumbnails, code, list rows
+    static let badge: CGFloat = 5      // small counters and tags
     static let gap: CGFloat = 14       // between rows of the top section
 }
 
@@ -3577,9 +3596,14 @@ struct ChipToggleStyle: ToggleStyle {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .foregroundStyle(on ? Color.accentColor : Color.primary.opacity(0.85))
-                .background(Capsule().fill(on ? Color.accentColor.opacity(0.16) : Color.clear))
-                .overlay(Capsule().strokeBorder(on ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.16), lineWidth: 1))
-                .contentShape(Capsule())
+                .background(RoundedRectangle(cornerRadius: UI.control, style: .continuous).fill(on ? Color.accentColor.opacity(0.16) : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: UI.control, style: .continuous).strokeBorder(on ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.16), lineWidth: 1))
+                .contentShape(RoundedRectangle(cornerRadius: UI.control, style: .continuous))
+                // a soft press: colors ease in, the chip dips and springs back
+                .animation(.easeOut(duration: 0.18), value: on)
+                .phaseAnimator([CGFloat(1), 0.96], trigger: on) { v, scale in v.scaleEffect(scale) } animation: { phase in
+                    phase == 1 ? .spring(response: 0.28, dampingFraction: 0.75) : .easeOut(duration: 0.07)
+                }
                 .onTapGesture { if enabled { configuration.isOn.toggle() } }
                 .opacity(enabled ? 1 : 0.4)
                 .accessibilityElement(children: .combine)
@@ -3588,7 +3612,7 @@ struct ChipToggleStyle: ToggleStyle {
     }
 }
 /// The main action: drawn by hand so it is the same capsule on every macOS version
-/// (before macOS 26 the system ignores .buttonBorderShape(.capsule) for this kind of button).
+/// (the system draws this kind of button differently on every macOS version).
 struct CapsuleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { CapsuleBody(configuration: configuration) }
 
@@ -3600,11 +3624,11 @@ struct CapsuleButtonStyle: ButtonStyle {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
                 .frame(height: 32)
-                .background(Capsule().fill(Color.accentColor.opacity(enabled ? 1 : 0.45)))
-                .overlay(Capsule().fill(Color.black.opacity(configuration.isPressed ? 0.15 : 0)))
+                .background(RoundedRectangle(cornerRadius: UI.control, style: .continuous).fill(Color.accentColor.opacity(enabled ? 1 : 0.45)))
+                .overlay(RoundedRectangle(cornerRadius: UI.control, style: .continuous).fill(Color.black.opacity(configuration.isPressed ? 0.15 : 0)))
                 .scaleEffect(configuration.isPressed ? 0.97 : 1)
                 .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-                .contentShape(Capsule())
+                .contentShape(RoundedRectangle(cornerRadius: UI.control, style: .continuous))
         }
     }
 }
@@ -3620,8 +3644,8 @@ struct KindToggle: View {
             segment(.audio, L("אודיו", "Audio"), "music.note")
         }
         .padding(3)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: UI.control, style: .continuous).fill(Color.primary.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: UI.control, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
         .fixedSize()
     }
 
@@ -3633,7 +3657,6 @@ struct KindToggle: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .symbolEffect(.bounce, value: on)
                 Text(title)
             }
             .font(.system(size: 13, weight: on ? .semibold : .regular))
@@ -3641,9 +3664,9 @@ struct KindToggle: View {
             .padding(.horizontal, 12)
             .frame(height: 24)
             .background {
-                if on { Capsule().fill(Color.accentColor).matchedGeometryEffect(id: "thumb", in: ns) }
+                if on { RoundedRectangle(cornerRadius: UI.control - 2, style: .continuous).fill(Color.accentColor).matchedGeometryEffect(id: "thumb", in: ns) }
             }
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: UI.control - 2, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -3688,12 +3711,12 @@ struct InputSection: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!m.canDownload)
             }
-            // the same inset on every side, so the button's capsule sits concentric in the field's
+            // the same inset on every side, so the button's corners sit concentric in the field's
             .padding(.leading, 18)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
-            .overlay(Capsule()
+            .background(RoundedRectangle(cornerRadius: UI.field, style: .continuous).fill(Color.primary.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: UI.field, style: .continuous)
                 .strokeBorder(focused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: focused ? 2 : 1))
 
             if m.info != nil || m.fetchError != nil || m.playlist != nil { PreviewRow() }
@@ -3748,7 +3771,7 @@ struct Chip: View {
             .font(.callout.weight(.medium))
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Capsule().fill(Color.primary.opacity(0.08)))
+            .background(RoundedRectangle(cornerRadius: UI.badge, style: .continuous).fill(Color.primary.opacity(0.08)))
     }
 }
 
@@ -3877,29 +3900,7 @@ struct ControlsRow: View {
             HStack(spacing: 10) {
                 KindToggle()
 
-                if m.kind == .video {
-                    Picker("", selection: $m.maxHeight) {
-                        Text(bestLabel).tag(0)
-                        Divider()
-                        ForEach(m.resolutionChoices, id: \.self) { Text(resLabel($0)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .help(L("רזולוציה", "Resolution"))
-
-                    Picker("", selection: $m.codec) {
-                        ForEach(m.codecChoices, id: \.self) { Text(m.codecLabel($0)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .help(L("H.264 נפתח בכל תוכנה. VP9 ו-AV1 מגיעים עד 4K בלי המרה, אבל לא כל תוכנה פותחת אותם (QuickTime לא מנגן VP9).", "H.264 opens in every app. VP9 and AV1 go up to 4K without conversion, but not every app can open them (QuickTime can't play VP9)."))
-                } else {
-                    Picker("", selection: $m.audioFormat) {
-                        ForEach(AudioFormat.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
+                FormatPills()
                 Spacer(minLength: 0)
             }
 
@@ -3926,6 +3927,155 @@ struct ControlsRow: View {
             .toggleStyle(ChipToggleStyle())
         }
         .controlSize(.large)
+    }
+
+}
+
+// MARK: - Quality pills: one pill (audio format) that splits into two (resolution + codec) like a drop
+
+final class PillWidths: ObservableObject { @Published var w: [Int: CGFloat] = [:] }
+
+struct PillWidthKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) { value.merge(nextValue()) { $1 } }
+}
+
+struct FormatPills: View {
+    @EnvironmentObject var m: AppModel
+    @StateObject private var widths = PillWidths()
+
+    var body: some View {
+        // YTD_SPLIT (test runs) freezes the animation at a point, to check its frames
+        let frozen = ProcessInfo.processInfo.environment["YTD_SPLIT"].flatMap { Double($0) }.map { CGFloat($0) }
+        SplitPills(split: frozen ?? (m.kind == .video ? 1 : 0), w: widths.w)
+            // slower than the toggle, so the stretch and the division can be seen
+            .animation(.timingCurve(0.45, 0, 0.4, 1, duration: 0.55), value: m.kind)
+            .onPreferenceChange(PillWidthKey.self) { v in
+                if v != widths.w { withAnimation(.snappy(duration: 0.2)) { widths.w = v } }
+            }
+    }
+}
+
+/// Draws both pill backgrounds in one blurred + thresholded layer, so as the second pill
+/// leaves the first they stay joined by a stretching neck that snaps — then settle apart.
+struct SplitPills: View, Animatable {
+    @EnvironmentObject var m: AppModel
+    @Environment(\.layoutDirection) private var dir
+    var split: CGFloat
+    var w: [Int: CGFloat]
+    var animatableData: CGFloat { get { split } set { split = newValue } }
+
+    static let h: CGFloat = 30, gap: CGFloat = 10, pad: CGFloat = 10
+
+    var body: some View {
+        let s = split, c = min(max(split, 0), 1)
+        let wRes = w[0] ?? 90, wCodec = w[1] ?? 90, wAud = w[2] ?? 90
+        let full = wRes + Self.gap + wCodec
+        // 1) the single pill stretches to nearly the full length  2) it pinches and divides in two
+        // linear inside: the one timing curve below sets the pace, so nothing slows down twice
+        let t1 = min(max(s / 0.45, 0), 1)
+        let t2 = (s - 0.45) / 0.55
+        let t2c = min(max(t2, 0), 1)
+        let stretched = wAud + (full * 0.94 - wAud) * t1
+        // the halves pull a little further apart than their final places (the neck stretches and snaps), then settle back
+        let pull = 16 * sin(.pi * min(max(t2c, 0), 1))
+        let aRight = stretched + (wRes - stretched) * t2c - pull
+        let bLeft = stretched * 0.5 + (wRes + Self.gap - stretched * 0.5) * t2c + pull
+        let bRight = stretched + (full - stretched) * t2c
+        let wA = max(aRight, 1)
+        let xB = bLeft, wB = max(bRight - bLeft, 1)
+        // thinner while stretched and at the moment of division, full again once apart
+        let thin = 1 - 0.1 * t1 * (1 - min(max(t2, 0), 1)) - 0.12 * sin(.pi * min(max(t2, 0), 1))
+        let hA = Self.h * thin, hB = Self.h * thin
+        let total = max(wA, bRight)
+        let rtl = dir == .rightToLeft
+        let place = { (x: CGFloat, width: CGFloat) -> CGFloat in rtl ? total - x - width : x }
+        let fill = Color.primary.opacity(0.08)
+        let p = Self.pad
+
+        ZStack(alignment: .topLeading) {
+            Canvas { ctx, _ in
+                ctx.addFilter(.alphaThreshold(min: 0.5, color: fill))
+                ctx.addFilter(.blur(radius: 4))   // also rounds the corners: drawn 4pt sharper above to end up at UI.control
+                ctx.drawLayer { l in
+                    l.fill(RoundedRectangle(cornerRadius: UI.control - 4, style: .continuous).path(in: CGRect(x: place(0, wA) + p, y: p + (Self.h - hA) / 2, width: wA, height: hA)), with: .color(.black))
+                    if s > 0.01 && wB > 1 {
+                        l.fill(RoundedRectangle(cornerRadius: UI.control - 4, style: .continuous).path(in: CGRect(x: place(xB, wB) + p, y: p + (Self.h - hB) / 2, width: wB, height: hB)), with: .color(.black))
+                    }
+                }
+            }
+            .frame(width: total + 2 * p, height: Self.h + 2 * p)
+            .offset(x: -p, y: -p)
+            .allowsHitTesting(false)
+
+            pill(0, resolutionMenu, width: wA)
+                .offset(x: place(0, wA))
+                .opacity(Double(min(max((c - 0.6) / 0.3, 0), 1)))
+                .allowsHitTesting(s > 0.5)
+            pill(2, audioMenu, width: wA)
+                .offset(x: place(0, wA))
+                .opacity(Double(min(max((0.3 - c) / 0.25, 0), 1)))
+                .allowsHitTesting(s <= 0.5)
+            pill(1, codecMenu, width: wB)
+                .offset(x: place(xB, wB))
+                .opacity(Double(min(max((s - 0.7) / 0.3, 0), 1)))
+                .allowsHitTesting(s > 0.5)
+        }
+        .frame(width: total, height: Self.h, alignment: .topLeading)
+        .environment(\.layoutDirection, .leftToRight)   // positions are mirrored by hand above
+    }
+
+    private func pill<V: View>(_ id: Int, _ menu: V, width: CGFloat) -> some View {
+        // the menu draws its own image before the text, so the arrows are drawn after it here
+        HStack(spacing: 5) {
+            menu.fixedSize()
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+                .allowsHitTesting(false)
+        }
+        .environment(\.layoutDirection, dir)
+            .fixedSize()
+            .background(GeometryReader { g in Color.clear.preference(key: PillWidthKey.self, value: [id: g.size.width + 28]) })
+            .frame(width: width, height: Self.h)
+            .clipped()
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.system(size: 13))
+    }
+
+    private var resolutionMenu: some View {
+        Menu {
+            Picker("", selection: $m.maxHeight) {
+                Text(bestLabel).tag(0)
+                Divider()
+                ForEach(m.resolutionChoices, id: \.self) { Text(resLabel($0)).tag($0) }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: { label(m.maxHeight == 0 ? bestLabel : resLabel(m.maxHeight)) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .help(L("רזולוציה", "Resolution"))
+    }
+
+    private var codecMenu: some View {
+        Menu {
+            Picker("", selection: $m.codec) {
+                ForEach(m.codecChoices, id: \.self) { Text(m.codecLabel($0)).tag($0) }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: { label(m.codecLabel(m.codec)) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .help(L("H.264 נפתח בכל תוכנה. VP9 ו-AV1 מגיעים עד 4K בלי המרה, אבל לא כל תוכנה פותחת אותם (QuickTime לא מנגן VP9).", "H.264 opens in every app. VP9 and AV1 go up to 4K without conversion, but not every app can open them (QuickTime can't play VP9)."))
+    }
+
+    private var audioMenu: some View {
+        Menu {
+            Picker("", selection: $m.audioFormat) {
+                ForEach(AudioFormat.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: { label(m.audioFormat.title) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
     }
 
     private var bestLabel: String {
@@ -4072,7 +4222,7 @@ struct DownloadsList: View {
                                 .font(.callout.weight(.medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                .background(RoundedRectangle(cornerRadius: UI.badge, style: .continuous).fill(Color.primary.opacity(0.08)))
                             Spacer()
                             if m.resumable.count > 1 {
                                 Button(L("המשך הכול (\(m.resumable.count))", "Continue all (\(m.resumable.count))")) { m.retryAll() }
