@@ -1615,6 +1615,15 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(language, forKey: "language"); Lang.hebrew = Lang.resolve(language) }
     }
     var isRTL: Bool { Lang.resolve(language) }
+    /// "system", "light" or "dark"
+    @Published var appearance: String { didSet { save("appearance", appearance); applyAppearance() } }
+    func applyAppearance() {
+        switch appearance {
+        case "light": NSApp?.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp?.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp?.appearance = nil
+        }
+    }
 
     private var fetchTask: Task<Void, Never>?
     fileprivate var fetchProcess: Process?
@@ -1633,6 +1642,7 @@ final class AppModel: ObservableObject {
         let lang = ProcessInfo.processInfo.environment["YTD_LANG"] ?? d.string(forKey: "language") ?? "system"
         language = lang
         Lang.hebrew = Lang.resolve(lang)
+        appearance = ProcessInfo.processInfo.environment["YTD_APPEARANCE"] ?? d.string(forKey: "appearance") ?? "system"
         kind = MediaKind(rawValue: d.string(forKey: "kind") ?? "") ?? .video
         maxHeight = d.object(forKey: "maxHeight") as? Int ?? 1080
         codec = VideoCodec(rawValue: d.string(forKey: "codec") ?? "") ?? .h264
@@ -1650,6 +1660,7 @@ final class AppModel: ObservableObject {
         ytdlpHistory = d.data(forKey: "ytdlpHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         ffHistory = d.data(forKey: "ffHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         AppModel.shared = self
+        DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
     }
 
     private func save(_ key: String, _ value: Any) {
@@ -3576,6 +3587,69 @@ struct ChipToggleStyle: ToggleStyle {
         }
     }
 }
+/// The main action: drawn by hand so it is the same capsule on every macOS version
+/// (before macOS 26 the system ignores .buttonBorderShape(.capsule) for this kind of button).
+struct CapsuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { CapsuleBody(configuration: configuration) }
+
+    struct CapsuleBody: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            configuration.label
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(Capsule().fill(Color.accentColor.opacity(enabled ? 1 : 0.45)))
+                .overlay(Capsule().fill(Color.black.opacity(configuration.isPressed ? 0.15 : 0)))
+                .scaleEffect(configuration.isPressed ? 0.97 : 1)
+                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .contentShape(Capsule())
+        }
+    }
+}
+
+/// Video / Audio: a capsule switch whose highlight slides to the chosen side.
+struct KindToggle: View {
+    @EnvironmentObject var m: AppModel
+    @Namespace private var ns
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segment(.video, L("וידאו", "Video"), "film")
+            segment(.audio, L("אודיו", "Audio"), "music.note")
+        }
+        .padding(3)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+        .fixedSize()
+    }
+
+    private func segment(_ kind: MediaKind, _ title: String, _ icon: String) -> some View {
+        let on = m.kind == kind
+        return Button {
+            guard !on else { return }
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) { m.kind = kind }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .symbolEffect(.bounce, value: on)
+                Text(title)
+            }
+            .font(.system(size: 13, weight: on ? .semibold : .regular))
+            .foregroundStyle(on ? Color.white : Color.primary.opacity(0.75))
+            .padding(.horizontal, 12)
+            .frame(height: 24)
+            .background {
+                if on { Capsule().fill(Color.accentColor).matchedGeometryEffect(id: "thumb", in: ns) }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
 extension View {
     func card(padding: CGFloat = 14) -> some View { modifier(Card(padding: padding)) }
 }
@@ -3610,9 +3684,7 @@ struct InputSection: View {
                         .padding(.horizontal, 6)
                         .frame(minWidth: 76)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
+                .buttonStyle(CapsuleButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(!m.canDownload)
             }
@@ -3803,13 +3875,7 @@ struct ControlsRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: UI.gap) {
             HStack(spacing: 10) {
-                Picker("", selection: $m.kind) {
-                    Label(L("וידאו", "Video"), systemImage: "film").tag(MediaKind.video)
-                    Label(L("אודיו", "Audio"), systemImage: "music.note").tag(MediaKind.audio)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
+                KindToggle()
 
                 if m.kind == .video {
                     Picker("", selection: $m.maxHeight) {
@@ -4205,6 +4271,14 @@ struct SettingsView: View {
                     Text("עברית").tag("he")
                     Text("English").tag("en")
                 }
+            }
+            Section(L("מראה", "Appearance")) {
+                Picker(L("ערכת צבעים", "Color theme"), selection: $m.appearance) {
+                    Text(L("לפי המערכת", "System")).tag("system")
+                    Text(L("בהיר", "Light")).tag("light")
+                    Text(L("כהה", "Dark")).tag("dark")
+                }
+                .pickerStyle(.segmented)
             }
             Section(L("שמירה", "Saving")) {
                 LabeledContent(L("תיקיית הורדות", "Downloads folder")) {
