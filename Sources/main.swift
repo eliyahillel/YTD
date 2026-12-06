@@ -238,6 +238,11 @@ enum Failure: Equatable {
     case unavailable    // nothing to be done: removed, blocked, not started…
 }
 
+/// "240 KB" / "240 ק״ב" in the app's language, not the system's.
+func fileSize(_ bytes: Int64) -> String {
+    bytes.formatted(.byteCount(style: .file).locale(Locale(identifier: Lang.hebrew ? "he" : "en")))
+}
+
 func classify(_ rawErr: String, lastPP: String?) -> Failure {
     let e = rawErr.lowercased()
     func has(_ needles: String...) -> Bool { needles.contains { e.contains($0) } }
@@ -272,6 +277,9 @@ func classify(_ rawErr: String, lastPP: String?) -> Failure {
     if pp.contains("videoconvertor") || pp.contains("remux") || has("error while opening encoder", "unknown encoder") {
         return .convert
     }
+    // ffmpeg refused its own command (e.g. a codec the container can't hold): retrying won't help
+    if has("conversion failed", "nothing was written", "could not write header", "invalid argument",
+           "error initializing output stream", "error opening output") { return .postprocess }
     if has("ffmpeg exited") && lastPP == nil { return .network }     // the download itself broke off
     if has("postprocessing", "ffmpeg exited", "conversion failed", "error opening output") { return .postprocess }
     return .extraction
@@ -297,6 +305,7 @@ func friendlyError(_ err: String, _ f: Failure? = nil) -> String {
         ("is not a valid url", L("הקישור לא תקין", "The link is not valid")),
         ("certificate_verify_failed", L("בעיית אבטחה בחיבור. VPN, אנטי-וירוס או רשת ארגונית מפריעים לחיבור המאובטח.", "Secure connection problem. A VPN, antivirus or office network is interfering.")),
         ("requested format is not available", L("האיכות שביקשת לא זמינה לסרטון הזה כרגע. נסה רזולוציה או קודק אחרים.", "The requested quality isn't available for this video right now. Try another resolution or codec.")),
+        ("nothing was written into output file", L("ffmpeg סירב לפקודת ההמרה (לא נכתב כלום לקובץ). זו בעיה ב-YTD ולא ברשת: העתק את יומן ההורדה (כפתור הלוח) ושלח למפתח.", "ffmpeg refused the conversion (nothing was written to the file). This is a YTD problem, not your network: copy the download log (the clipboard button) and send it to the developer.")),
         ("http error 403", L("יוטיוב חסם את ההורדה (שגיאה 403). בדרך כלל עדכון של yt-dlp פותר את זה: הגדרות ← בדוק עדכונים.", "YouTube blocked the download (error 403). A yt-dlp update usually fixes this: Settings → Check for updates.")),
         ("no space left", L("אין מספיק מקום בדיסק. פנה מקום ולחץ על נסה שוב.", "Not enough disk space. Free some space and press Try again.")),
     ]
@@ -1615,6 +1624,16 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(language, forKey: "language"); Lang.hebrew = Lang.resolve(language) }
     }
     var isRTL: Bool { Lang.resolve(language) }
+    /// Sound at the end of a download (one of the system sounds in /System/Library/Sounds).
+    @Published var soundOn: Bool { didSet { save("soundOn", soundOn) } }
+    @Published var soundName: String {
+        didSet { save("soundName", soundName); NSSound(named: soundName)?.play() }   // let the choice be heard
+    }
+    static let systemSounds: [String] = {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: "/System/Library/Sounds")) ?? []
+        let names = files.filter { $0.hasSuffix(".aiff") }.map { ($0 as NSString).deletingPathExtension }.sorted()
+        return names.isEmpty ? ["Purr"] : names
+    }()
     /// "system", "light" or "dark"
     @Published var appearance: String { didSet { save("appearance", appearance); applyAppearance() } }
     func applyAppearance() {
@@ -1642,6 +1661,8 @@ final class AppModel: ObservableObject {
         let lang = ProcessInfo.processInfo.environment["YTD_LANG"] ?? d.string(forKey: "language") ?? "system"
         language = lang
         Lang.hebrew = Lang.resolve(lang)
+        soundOn = d.object(forKey: "soundOn") as? Bool ?? true
+        soundName = d.string(forKey: "soundName") ?? "Purr"
         appearance = ProcessInfo.processInfo.environment["YTD_APPEARANCE"] ?? d.string(forKey: "appearance") ?? "system"
         kind = MediaKind(rawValue: d.string(forKey: "kind") ?? "") ?? .video
         maxHeight = d.object(forKey: "maxHeight") as? Int ?? 1080
@@ -2692,9 +2713,13 @@ final class AppModel: ObservableObject {
         a += o.args(softwareEncode: job.fix.softwareEncode)
         if let r = job.range, !job.info.isLive {
             let end = r.1.map { String(format: "%.3f", $0) } ?? "inf"
-            // An exact cut re-encodes the clip; do it at high quality instead of ffmpeg's defaults
-            a += ["--download-sections", "*" + String(format: "%.3f", r.0) + "-" + end, "--force-keyframes-at-cuts",
-                  "--downloader-args", "ffmpeg_o:-c:v libx264 -crf 16 -preset fast -c:a aac -b:a 256k"]
+            // An exact cut re-encodes the clip
+            a += ["--download-sections", "*" + String(format: "%.3f", r.0) + "-" + end, "--force-keyframes-at-cuts"]
+            // video: at high quality instead of ffmpeg's defaults. Audio: ffmpeg picks the codec that fits the
+            // container it gets (Opus in WebM, AAC in M4A) — forcing AAC into WebM fails with "Invalid argument".
+            if job.opts.kind == .video {
+                a += ["--downloader-args", "ffmpeg_o:-c:v libx264 -crf 16 -preset fast -c:a aac -b:a 256k"]
+            }
         }
         let suffix = job.rangeFileLabel.map { " [\($0.replacingOccurrences(of: "%", with: "%%"))]" } ?? ""
         // File name ends with what was downloaded, e.g. "[1080p60 H264]" or "[MP3]"
@@ -2829,7 +2854,7 @@ final class AppModel: ObservableObject {
         try? fm.removeItem(atPath: test)
         if let free = try? URL(fileURLWithPath: dir).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage, free < 300_000_000 {
-            let s = ByteCountFormatter.string(fromByteCount: free, countStyle: .file)
+            let s = fileSize(free)
             return L("נשארו רק \(s) פנויים בדיסק. פנה מקום ונסה שוב.", "Only \(s) free on the disk. Free up space and try again.")
         }
         return nil
@@ -3366,7 +3391,7 @@ final class AppModel: ObservableObject {
         var size = ""
         if let out = job.output,
            let bytes = (try? FileManager.default.attributesOfItem(atPath: out))?[.size] as? NSNumber {
-            size = ByteCountFormatter.string(fromByteCount: bytes.int64Value, countStyle: .file)
+            size = fileSize(bytes.int64Value)
         }
         job.detail = [note ?? L("הושלם", "Done"), size].filter { !$0.isEmpty }.joined(separator: " · ")
         job.date = Date()
@@ -3495,7 +3520,7 @@ final class AppModel: ObservableObject {
     }
 
     private func notify(_ title: String, _ body: String) {
-        NSSound(named: "Glass")?.play()
+        if soundOn { NSSound(named: soundName)?.play() }
         guard !NSApp.isActive else { return }
         let c = UNMutableNotificationContent()
         c.title = title
@@ -4430,6 +4455,13 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            Section(L("צליל", "Sound")) {
+                Toggle(L("צליל בסוף הורדה", "Play a sound when a download ends"), isOn: $m.soundOn)
+                Picker(L("צליל", "Sound"), selection: $m.soundName) {
+                    ForEach(AppModel.systemSounds, id: \.self) { Text($0).tag($0) }
+                }
+                .disabled(!m.soundOn)
+            }
             Section(L("שמירה", "Saving")) {
                 LabeledContent(L("תיקיית הורדות", "Downloads folder")) {
                     HStack {
@@ -4745,7 +4777,7 @@ struct FormatPicker: View {
                             Text(r.vcodec)
                             Text(r.acodec)
                             Text(r.kbps.map(String.init) ?? "")
-                            Text(r.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "")
+                            Text(r.size.map { fileSize($0) } ?? "")
                             Text(r.note).foregroundStyle(.secondary)
                         }
                         .font(.system(.callout, design: .monospaced))

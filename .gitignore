@@ -1,2 +1,9 @@
 build/
 .DS_Store
+homebrew-tap/
+# agent docs stay local (not published)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+PROJECT.md
+.agent/

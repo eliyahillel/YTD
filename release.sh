@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 V="${1:?usage: ./release.sh <version>, e.g. 1.0.1}"
-TAP="../homebrew-tap"
+TAP="homebrew-tap"          # the tap repo lives inside this workspace (git-ignored)
 FORMULA="$TAP/Formula/ytd.rb"
 CASK="$TAP/Casks/ytd.rb"
 gh auth status >/dev/null 2>&1 || { echo "gh is not signed in: run  gh auth login"; exit 1; }
