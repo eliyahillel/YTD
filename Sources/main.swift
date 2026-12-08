@@ -1533,6 +1533,74 @@ final class Job: ObservableObject, Identifiable {
 
 // MARK: - App model
 
+// MARK: - Dock icon while downloading
+
+/// The app icon (same geometry as Sources/makeicon.swift — keep the two in step), drawn live for the Dock.
+/// `fill`: 0…1 how much of the arrow is filled (top → bottom, the way a download flows); nil = no progress
+/// known, then a soft band of light runs down the arrow (`phase` 0…1).
+func dockIcon(fill: Double?, phase: CGFloat) -> NSImage {
+    NSImage(size: NSSize(width: 512, height: 512), flipped: false) { _ in
+        let t = NSAffineTransform(); t.scale(by: 0.5); t.concat()      // drawn in the 1024 space of makeicon
+        func rounded(_ r: NSRect, _ rad: CGFloat) -> NSBezierPath { NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad) }
+        func triangle(_ p: [CGPoint], radius: CGFloat) -> NSBezierPath {
+            func toward(_ a: CGPoint, _ b: CGPoint, _ d: CGFloat) -> CGPoint {
+                let dx = b.x - a.x, dy = b.y - a.y, l = sqrt(dx * dx + dy * dy)
+                return CGPoint(x: a.x + dx / l * d, y: a.y + dy / l * d)
+            }
+            let path = NSBezierPath()
+            for i in 0..<3 {
+                let a = p[(i + 2) % 3], b = p[i], c = p[(i + 1) % 3]
+                let p1 = toward(b, a, radius), p2 = toward(b, c, radius)
+                if i == 0 { path.move(to: p1) } else { path.line(to: p1) }
+                path.curve(to: p2, controlPoint1: b, controlPoint2: b)
+            }
+            path.close()
+            return path
+        }
+        let body = NSRect(x: 100, y: 100, width: 824, height: 824)
+        let red1 = NSColor(red: 1.0, green: 0.20, blue: 0.20, alpha: 1)
+        let red2 = NSColor(red: 0.80, green: 0.0, blue: 0.05, alpha: 1)
+        NSColor(white: 0.98, alpha: 1).setFill(); rounded(body, 185).fill()
+        let edge = rounded(body.insetBy(dx: 1, dy: 1), 184); edge.lineWidth = 2
+        NSColor(white: 0, alpha: 0.08).setStroke(); edge.stroke()
+        let screen = NSRect(x: 190, y: 330, width: 644, height: 450)
+        NSGradient(colors: [red1, red2])!.draw(in: rounded(screen, 130), angle: -90)
+
+        let top = screen.midY + 137.5, bottom = screen.midY - 137.5
+        // head and stem overlap, so each layer is drawn as a whole (no brighter seam where they meet)
+        let parts = [triangle([CGPoint(x: 400, y: bottom + 150), CGPoint(x: 624, y: bottom + 150), CGPoint(x: 512, y: bottom)], radius: 26),
+                     rounded(NSRect(x: 486, y: bottom + 135, width: 52, height: top - (bottom + 135)), 20)]
+        let cg = NSGraphicsContext.current!.cgContext
+        func layer(alpha: CGFloat, _ draw: () -> Void) {
+            cg.saveGState(); cg.setAlpha(alpha); cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            draw()
+            cg.endTransparencyLayer(); cg.restoreGState()
+        }
+        // the arrow's empty part: a faint white, so its shape stays readable
+        layer(alpha: 0.32) { NSColor.white.setFill(); parts.forEach { $0.fill() } }
+        // the filled part, cut to the arrow's shape
+        layer(alpha: 1) {
+            NSColor.white.setFill()
+            if let f = fill {
+                let h = (top - bottom) * CGFloat(min(max(f, 0), 1))
+                NSRect(x: 380, y: top - h, width: 264, height: h + 2).fill()
+            } else {
+                // a band of light sliding down through the arrow, fading in and out at the ends
+                let band: CGFloat = 120, y = top + band - (top - bottom + 2 * band) * phase
+                NSGradient(colors: [NSColor(white: 1, alpha: 0), .white, NSColor(white: 1, alpha: 0)])!
+                    .draw(in: NSRect(x: 380, y: y - band, width: 264, height: band), angle: 90)
+            }
+            // keep only what's inside the arrow
+            cg.setBlendMode(.destinationIn)
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            NSColor.white.setFill(); parts.forEach { $0.fill() }
+            cg.endTransparencyLayer()
+        }
+        red2.setFill(); rounded(NSRect(x: 330, y: 245, width: 364, height: 44), 22).fill()
+        return true
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     static var shared: AppModel?
@@ -1901,6 +1969,16 @@ final class AppModel: ObservableObject {
                 }
             }
             if let v = env["YTD_OUT"] { outputDir = v }
+            if env["YTD_DOCKFRAMES"] != nil {          // the Dock animation's frames, as PNGs next to the snapshots
+                let frames: [(String, Double?, CGFloat)] = [("0", 0, 0), ("35", 0.35, 0), ("70", 0.7, 0), ("100", 1, 0),
+                                                            ("busy-a", nil, 0.3), ("busy-b", nil, 0.6)]
+                for (name, f, ph) in frames {
+                    let img = dockIcon(fill: f, phase: ph)
+                    if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: prefix + "dock-\(name).png"))
+                    }
+                }
+            }
             if let v = env["YTD_ADVTEXT"] { advText = v }
             if let v = env["YTD_URLTEXT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared?.url = v } }
             if let v = env["YTD_ADVVALUES"], let d = try? JSONSerialization.jsonObject(with: Data(v.utf8)) as? [String: String] { advValues = d }
@@ -3517,6 +3595,40 @@ final class AppModel: ObservableObject {
     private func updateBadge() {
         let n = jobs.filter { $0.isActive || $0.state == .queued }.count
         NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+        if n > 0 { startDockAnimation() }
+    }
+
+    // The Dock icon's arrow fills with the overall progress while downloads run.
+    private var dockTimer: Timer?
+    private var dockFill: Double = 0
+    private var dockPhase: CGFloat = 0
+
+    private func startDockAnimation() {
+        guard dockTimer == nil else { return }
+        dockFill = 0
+        dockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { _ in
+            MainActor.assumeIsolated { AppModel.shared?.dockTick() }
+        }
+        RunLoop.main.add(dockTimer!, forMode: .common)
+    }
+
+    private func dockTick() {
+        let active = jobs.filter { $0.isActive || $0.state == .queued }
+        guard !active.isEmpty else {
+            dockTimer?.invalidate(); dockTimer = nil
+            NSApp.applicationIconImage = nil          // back to the icon in the bundle
+            return
+        }
+        // the average of what's known; nothing known yet (fetching, converting, live) → the running light
+        let known = active.filter { $0.state == .running }.compactMap(\.progress)
+        if known.isEmpty {
+            dockPhase = (dockPhase + 1.0 / 22).truncatingRemainder(dividingBy: 1)
+            NSApp.applicationIconImage = dockIcon(fill: nil, phase: dockPhase)
+        } else {
+            let target = known.reduce(0, +) / Double(known.count)
+            dockFill += (target - dockFill) * 0.18     // glide toward it instead of jumping
+            NSApp.applicationIconImage = dockIcon(fill: dockFill, phase: 0)
+        }
     }
 
     private func notify(_ title: String, _ body: String) {
