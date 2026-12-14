@@ -8,13 +8,28 @@ import Network
 import SQLite3
 import CommonCrypto
 import Security
+import CryptoKit
 
 // MARK: - External tools
 
 enum Tools {
     static let searchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
+    /// A newer yt-dlp from GitHub (the official macOS build), used only while Homebrew lags behind
+    /// a release. Installed on request after a failed download, removed once Homebrew catches up.
+    static var githubDir: String {
+        ProcessInfo.processInfo.environment["YTD_GHDIR"]                // test hook: keep tests out of the real folder
+            ?? NSHomeDirectory() + "/Library/Application Support/YTD/yt-dlp-github"
+    }
+    static var githubYtdlp: String { githubDir + "/yt-dlp_macos" }
+
     static func find(_ name: String) -> String? {
+        if name == "yt-dlp", FileManager.default.isExecutableFile(atPath: githubYtdlp) { return githubYtdlp }
+        return findSystem(name)
+    }
+
+    /// The tool from Homebrew or the system, ignoring the GitHub copy of yt-dlp.
+    static func findSystem(_ name: String) -> String? {
         for dir in searchPaths {
             let p = dir + "/" + name
             if FileManager.default.isExecutableFile(atPath: p) { return p }
@@ -477,6 +492,7 @@ struct DownloadOptions: Codable {
     var videoMax: Int?
     var exactCut = false        // a clip: cut precisely, which re-encodes to H.264
     var embed = true            // write title/channel/date and the cover image into the file
+    var autoSubs: Bool?         // nil/true: also YouTube's automatic subtitles; false: only the creator's
     var extra: [String]?        // advanced: more yt-dlp parameters
     var ffmpeg: FFStep?         // advanced: ffmpeg processing after the download
 
@@ -556,8 +572,8 @@ struct DownloadOptions: Codable {
         }
         if subs {
             // --ignore-errors: a subtitle that fails (YouTube often refuses translated ones) must not cancel the video
-            a += ["--write-subs", "--write-auto-subs", "--sub-langs", "he,en,-live_chat", "--convert-subs", "srt",
-                  "--ignore-errors", "--sleep-subtitles", "1"]
+            a += ["--write-subs"] + (autoSubs == false ? [] : ["--write-auto-subs"])
+            a += ["--sub-langs", "he,en,-live_chat", "--convert-subs", "srt", "--ignore-errors", "--sleep-subtitles", "1"]
         }
         if thumb { a += ["--write-thumbnail", "--convert-thumbnails", "jpg"] }
         if embed { a += ["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"] }
@@ -1214,6 +1230,7 @@ struct VideoInfo {
     let videoFormatCount: Int
     var formatRows: [FormatRow] = []    // the full table, for the advanced format picker
     var clientStep = 0          // which way of asking YouTube produced this list
+    var uploadDate: String?     // YYYYMMDD, when the site gives it
 
     var isLive: Bool { liveStatus == "is_live" }
 
@@ -1261,6 +1278,7 @@ struct VideoInfo {
         hasAudio = formats.isEmpty ? nil : formats.contains { (($0["acodec"] as? String) ?? "none") != "none" }
         videoFormatCount = count
         formatRows = formats.compactMap(FormatRow.init)
+        uploadDate = json["upload_date"] as? String
     }
 
     /// A video listed inside a playlist: we know its name and link, not yet its formats.
@@ -1406,6 +1424,8 @@ final class Job: ObservableObject, Identifiable {
     var index: Int?              // position in the playlist
     var restored = false         // came back unfinished from the previous launch
     var startStep = 0            // the YouTube route that worked for the preview
+    var outDir: String?          // a folder of its own instead of the app's (DaVinci panel downloads)
+    var bridgeID: String?        // set when the DaVinci panel asked for this download
 
     @Published var state: State = .queued
     @Published var progress: Double?
@@ -1636,7 +1656,21 @@ final class AppModel: ObservableObject {
     @Published var updateState: UpdateState = .idle
 
     enum UpdateState: Equatable {
-        case idle, checking, upToDate, available(String), updating, updated, notYet(String), failed
+        case idle, checking, upToDate, available(String), updating, updated, notYet(String), failed, githubFailed
+    }
+    /// When a download last failed. The offer to take yt-dlp from GitHub shows only within an hour of one.
+    @Published var lastFailure: Date? { didSet { if let t = lastFailure { save("lastFailure", t.timeIntervalSince1970) } } }
+    var failedRecently: Bool { lastFailure.map { Date().timeIntervalSince($0) < 3600 } ?? false }
+    private var lastFailureCheck: Date?
+    @Published var githubBannerHidden = false
+    @Published var githubInstalling = false
+    @Published var githubJustInstalled = false
+    /// The main-window offer: only after a download failed in the last hour and Homebrew doesn't have the new yt-dlp yet.
+    var showGitHubOffer: Bool {
+        guard !githubBannerHidden else { return false }
+        if githubInstalling || githubJustInstalled { return true }
+        guard failedRecently else { return false }
+        switch updateState { case .notYet, .githubFailed: return true; default: return false }
     }
     /// Updates of YTD itself (yt-dlp has its own `updateState`).
     @Published var appUpdate: AppUpdate = .idle
@@ -1719,6 +1753,11 @@ final class AppModel: ObservableObject {
     private var updateTask: Task<Void, Never>?
     private var lastPasteboardChange = -1
     private var forcedUpdateThisSession = false
+    var bridgeTimer: Timer?
+    @Published var pluginInstalled = ResolvePlugin.installed
+    @Published var pluginNote: String?
+    var bridgeLast: [String: String] = [:]
+    var bridgeCancelled: Set<String> = []     // panel requests cancelled before their job existed (still reading details)
 
     init() {
         let d = UserDefaults.standard
@@ -1748,6 +1787,8 @@ final class AppModel: ObservableObject {
         ffKeep = d.object(forKey: "ffKeep") as? Bool ?? true
         ytdlpHistory = d.data(forKey: "ytdlpHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         ffHistory = d.data(forKey: "ffHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
+        if let t = d.object(forKey: "lastFailure") as? Double { lastFailure = Date(timeIntervalSince1970: t) }
+        if let f = ProcessInfo.processInfo.environment["YTD_FAILEDAGO"], let secs = Double(f) { lastFailure = Date().addingTimeInterval(-secs) }   // test hook
         AppModel.shared = self
         DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
     }
@@ -1864,6 +1905,13 @@ final class AppModel: ObservableObject {
         return list
     }
 
+    /// The codec the site serves at its best quality: what a plain "best" download gets, with no conversion.
+    /// Same order yt-dlp prefers at equal resolution (AV1, then VP9, then H.264).
+    var originalCodec: VideoCodec? {
+        guard let cm = info?.codecMax, let top = cm.values.max() else { return nil }
+        return [VideoCodec.av1, .vp9, .h264].first { cm[$0] == top }
+    }
+
     func codecLabel(_ c: VideoCodec) -> String {
         guard let cm = info?.codecMax, !cm.isEmpty else { return c.title }
         guard let top = cm[c] else { return L("\(c.title) · לא זמין בסרטון הזה", "\(c.title) · not available for this video") }
@@ -1930,8 +1978,18 @@ final class AppModel: ObservableObject {
         checkTools()
         if let arg = CommandLine.arguments.dropFirst().first(where: looksLikeURL) { url = arg }
         checkClipboard()
-        Task { version = await currentVersion() }
-        if autoUpdate {
+        Task {
+            await dropGitHubYtdlpIfCaughtUp()
+            version = await currentVersion()
+        }
+        startBridge()
+        refreshResolvePlugin()
+        if let tag = ProcessInfo.processInfo.environment["YTD_NOTYET"] {    // test hook: pretend Homebrew lags behind `tag`
+            updateState = .notYet(tag)
+            if ProcessInfo.processInfo.environment["YTD_GHINSTALL"] != nil {   // …and press "Update from GitHub"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { AppModel.shared?.installYtdlpFromGitHub() }
+            }
+        } else if autoUpdate {
             Task { await checkForUpdateOnLaunch() }
             Task { await checkAppUpdate() }
         }
@@ -2047,7 +2105,7 @@ final class AppModel: ObservableObject {
             if let secs = env["YTD_FETCHREPORT"].flatMap({ Double($0) }) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + secs) {
                     guard let m = AppModel.shared else { return }
-                    let t = "FETCH|link=\(m.link ?? "nil")|info=\(m.info?.title ?? "nil")|res=\(m.info?.maxHeight ?? 0)|live=\(m.info?.liveStatus ?? "-")|playlist=\(m.playlist?.entries.count ?? 0)|error=\(m.fetchError ?? "nil")|retry=\(m.fetchCanRetry)|login=\(m.fetchNeedsLogin)|canDownload=\(m.canDownload)\n"
+                    let t = "FETCH|link=\(m.link ?? "nil")|info=\(m.info?.title ?? "nil")|res=\(m.info?.maxHeight ?? 0)|live=\(m.info?.liveStatus ?? "-")|playlist=\(m.playlist?.entries.count ?? 0)|error=\(m.fetchError ?? "nil")|retry=\(m.fetchCanRetry)|login=\(m.fetchNeedsLogin)|canDownload=\(m.canDownload)|codecs=\(m.codecChoices.map { m.codecLabel($0) + ($0 == m.originalCodec ? " (original)" : "") })\n"
                     FileHandle.standardError.write(t.data(using: .utf8)!)
                 }
             }
@@ -2198,6 +2256,86 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: yt-dlp from GitHub (while Homebrew lags behind)
+
+    /// After a failed download: if yt-dlp has a newer release, find out whether Homebrew has it yet,
+    /// so the GitHub offer can appear when it doesn't. At most once every 10 minutes.
+    private func checkAfterFailure() {
+        githubBannerHidden = false
+        switch updateState { case .checking, .updating, .notYet: return; default: break }
+        if let t = lastFailureCheck, Date().timeIntervalSince(t) < 600 { return }
+        lastFailureCheck = Date()
+        Task {
+            guard let latest = await latestReleaseTag() else { return }
+            let installed = await currentVersion()
+            guard !installed.isEmpty, latest > installed else { return }
+            if autoUpdate { await checkForUpdateOnLaunch() } else { updateState = .available(latest) }
+        }
+    }
+
+    /// Takes the latest yt-dlp straight from GitHub (the official macOS build, checked against the
+    /// release's SHA2-256SUMS) and uses it until Homebrew has that version too.
+    func installYtdlpFromGitHub() {
+        switch updateState { case .checking, .updating: return; default: break }
+        updateState = .updating
+        githubInstalling = true
+        Task {
+            let ok = await downloadGitHubYtdlp()
+            version = await currentVersion()
+            updateState = ok ? .updated : .githubFailed
+            githubInstalling = false
+            githubJustInstalled = ok
+            checkTools()
+        }
+    }
+
+    private func downloadGitHubYtdlp() async -> Bool {
+        guard let tag = await latestReleaseTag() else { return false }
+        let base = "https://github.com/yt-dlp/yt-dlp/releases/download/\(tag)/"
+        guard let sumsURL = URL(string: base + "SHA2-256SUMS"), let zipURL = URL(string: base + "yt-dlp_macos.zip"),
+              let (sums, r1) = try? await URLSession.shared.data(from: sumsURL),
+              (r1 as? HTTPURLResponse)?.statusCode == 200,
+              let line = String(decoding: sums, as: UTF8.self).split(separator: "\n")
+                  .first(where: { $0.hasSuffix(" yt-dlp_macos.zip") }),
+              let expected = line.split(separator: " ").first.map({ String($0).lowercased() }),
+              let (tmp, r2) = try? await URLSession.shared.download(from: zipURL)
+        else { return false }
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: tmp) }
+        guard (r2 as? HTTPURLResponse)?.statusCode == 200,
+              let zip = try? Data(contentsOf: tmp, options: .mappedIfSafe),
+              SHA256.hash(data: zip).map({ String(format: "%02x", $0) }).joined() == expected else { return false }
+        let dir = Tools.githubDir, staging = dir + ".new"
+        try? fm.removeItem(atPath: staging)
+        try? fm.createDirectory(atPath: staging, withIntermediateDirectories: true)
+        // the first run of new files is slow (macOS checks them), so do it here and not in the next download
+        guard (await runProcess("/usr/bin/ditto", ["-x", "-k", tmp.path, staging])).status == 0,
+              (await runProcess(staging + "/yt-dlp_macos", ["--version"])).out.trimmed == tag else {
+            try? fm.removeItem(atPath: staging)
+            return false
+        }
+        while jobs.contains(where: { $0.process?.isRunning == true }) {      // never swap yt-dlp under a download
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        try? fm.removeItem(atPath: dir)
+        do { try fm.moveItem(atPath: staging, toPath: dir) } catch { try? fm.removeItem(atPath: staging); return false }
+        return true
+    }
+
+    /// Removes the GitHub copy once Homebrew's (or the system's) yt-dlp is at least as new.
+    private func dropGitHubYtdlpIfCaughtUp() async {
+        let gh = Tools.githubYtdlp
+        guard FileManager.default.isExecutableFile(atPath: gh), let sys = Tools.findSystem("yt-dlp") else { return }
+        let ghVersion = (await runProcess(gh, ["--version"])).out.trimmed
+        let sysVersion = (await runProcess(sys, ["--version"])).out.trimmed
+        guard !sysVersion.isEmpty, sysVersion >= ghVersion else { return }
+        while jobs.contains(where: { $0.process?.isRunning == true }) {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        try? FileManager.default.removeItem(atPath: Tools.githubDir)
+        version = await currentVersion()
+    }
+
     // MARK: updating YTD itself
 
     static let appRepo = "eliyahillel/YTD"
@@ -2327,9 +2465,10 @@ final class AppModel: ObservableObject {
             var pkgs = ["yt-dlp"]
             if (await runProcess(brew, ["list", "--versions", "deno"])).status == 0 { pkgs.append("deno") }
             _ = await runProcess(brew, ["upgrade", "--quiet"] + pkgs)
-        } else if let yt = Tools.find("yt-dlp") {
+        } else if let yt = Tools.findSystem("yt-dlp") {
             _ = await runProcess(yt, ["-U"])
         }
+        await dropGitHubYtdlpIfCaughtUp()
         if let yt = Tools.find("yt-dlp") { _ = await runProcess(yt, ["--rm-cache-dir"]) }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastUpdate")
         version = await currentVersion()
@@ -2672,6 +2811,10 @@ final class AppModel: ObservableObject {
     /// Everything that failed or was left unfinished.
     var resumable: [Job] { jobs.filter { $0.state == .failed || $0.state == .cancelled } }
 
+    func retryFailed() {
+        for j in jobs where j.state == .failed { retry(j) }
+    }
+
     func retryAll() {
         for j in resumable {
             j.fix = Remedies()
@@ -2761,7 +2904,7 @@ final class AppModel: ObservableObject {
     private func cookiesActive(_ job: Job) -> Bool { !cookiesBrowser.isEmpty && !job.fix.noCookies }
 
     private func buildArgs(_ job: Job, attempt: Int, cookies: [String] = []) -> [String] {
-        var dir = outputDir.replacingOccurrences(of: "%", with: "%%")
+        var dir = (job.outDir ?? outputDir).replacingOccurrences(of: "%", with: "%%")
         if let f = job.folder { dir += "/" + f.replacingOccurrences(of: "%", with: "%%") }
         let num = job.index.map { String(format: "%02d - ", $0) } ?? ""
         // byte limits keep the whole name under the 255-byte file-name cap, also with Hebrew titles
@@ -2777,7 +2920,7 @@ final class AppModel: ObservableObject {
                  "--print", "after_move:FINAL|%(filepath)s"]
         if let ff = Tools.find("ffmpeg") { a += ["--ffmpeg-location", ff] }
         // where relative names land (a parameter's own "-o", files per chapter…)
-        a += ["-P", outputDir + (job.folder.map { "/" + $0 } ?? "")]
+        a += ["-P", (job.outDir ?? outputDir) + (job.folder.map { "/" + $0 } ?? "")]
         a += cookies
         switch job.fix.extractStep {
         case 1: a += ["--extractor-args", "youtube:player_client=web_embedded"]
@@ -2923,7 +3066,7 @@ final class AppModel: ObservableObject {
     /// Things that would make the download fail no matter what; cheaper to find out before starting.
     private func preflight(_ job: Job) -> String? {
         let fm = FileManager.default
-        var dir = outputDir
+        var dir = job.outDir ?? outputDir
         if let f = job.folder { dir += "/" + f }
         do { try fm.createDirectory(atPath: dir, withIntermediateDirectories: true) }
         catch { job.needsFolder = true; return folderMessage() }
@@ -3121,6 +3264,8 @@ final class AppModel: ObservableObject {
         job.progress = nil
         job.detail = message
         job.note("FAILED: \(message)")
+        lastFailure = Date()
+        checkAfterFailure()
         saveHistory()
         debugReport(job)
         notify(L("ההורדה נכשלה", "Download failed"), job.info.title)
@@ -3642,6 +3787,283 @@ final class AppModel: ObservableObject {
     }
 }
 
+// MARK: - DaVinci bridge
+
+/// The DaVinci Resolve panel hands downloads to YTD through files: it writes a request to
+/// `bridge/jobs/<id>.json`, YTD downloads it like any other job and keeps `bridge/status/<id>.json` current.
+/// The panel then imports the finished file into the Resolve project.
+enum Bridge {
+    static var dir: String {
+        ProcessInfo.processInfo.environment["YTD_BRIDGEDIR"]                     // test hook
+            ?? NSHomeDirectory() + "/Library/Application Support/YTD/bridge"
+    }
+    static var jobsDir: String { dir + "/jobs" }
+    static var statusDir: String { dir + "/status" }
+    /// Test copies stay away from the real bridge unless given their own folder.
+    static var enabled: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["YTD_SNAPSHOT"] == nil || env["YTD_BRIDGEDIR"] != nil
+    }
+}
+
+struct BridgeRequest: Decodable {
+    let id: String
+    let url: String
+    let kind: String?          // "video" | "audio"
+    let maxHeight: Int?        // 0 = best
+    let codec: String?         // h264 | vp9 | av1
+    let audioFormat: String?   // m4a | mp3
+    let outDir: String
+    let start: Double?         // a part of the video, in seconds
+    let end: Double?
+    let handles: Double?       // extra seconds kept on both sides of the part
+    let subs: String?          // nil/"off" | "creator" (only the creator's) | "auto" (also automatic ones)
+    let cancel: Bool?
+    let target: String?        // with cancel: the request to stop
+}
+
+extension AppModel {
+    func startBridge() {
+        guard Bridge.enabled, bridgeTimer == nil else { return }
+        try? FileManager.default.createDirectory(atPath: Bridge.jobsDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: Bridge.statusDir, withIntermediateDirectories: true)
+        let t = Timer(timeInterval: 0.5, repeats: true) { _ in
+            MainActor.assumeIsolated { AppModel.shared?.bridgeTick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        bridgeTimer = t
+    }
+
+    func bridgeTick() {
+        let fm = FileManager.default
+        if let names = try? fm.contentsOfDirectory(atPath: Bridge.jobsDir) {
+            for n in names.sorted() where n.hasSuffix(".json") {
+                let p = Bridge.jobsDir + "/" + n
+                guard let d = fm.contents(atPath: p) else { continue }
+                try? fm.removeItem(atPath: p)
+                guard let r = try? JSONDecoder().decode(BridgeRequest.self, from: d),
+                      !r.id.isEmpty, r.id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { continue }
+                if r.cancel == true {
+                    let target = r.target ?? r.id
+                    if let j = jobs.first(where: { $0.bridgeID == target }) { cancel(j) } else { bridgeCancelled.insert(target) }
+                } else {
+                    takeBridgeRequest(r)
+                }
+            }
+        }
+        for j in jobs where j.bridgeID != nil { writeBridgeStatus(j) }
+    }
+
+    private func takeBridgeRequest(_ r: BridgeRequest) {
+        writeBridge(r.id, ["id": r.id, "state": "fetching", "url": r.url,
+                           "detail": L("קורא את פרטי הסרטון…", "Reading the video's details…")])
+        Task {
+            let (found, problem) = await bridgeFetch(r.url)
+            if bridgeCancelled.remove(r.id) != nil {        // cancelled while the details were being read
+                writeBridge(r.id, ["id": r.id, "state": "cancelled", "url": r.url, "detail": L("בוטל", "Cancelled")])
+                return
+            }
+            guard let info = found else {
+                writeBridge(r.id, ["id": r.id, "state": "failed", "url": r.url, "detail": problem])
+                return
+            }
+            var o = DownloadOptions(kind: r.kind == "audio" ? .audio : .video, maxHeight: r.maxHeight ?? 0,
+                                    codec: VideoCodec(rawValue: r.codec ?? "") ?? .h264,
+                                    audioFormat: AudioFormat(rawValue: r.audioFormat ?? "") ?? .m4a,
+                                    subs: r.subs == "creator" || r.subs == "auto", thumb: false, infoFile: false,
+                                    maxH264: info.maxH264, videoMax: info.maxHeight)
+            o.embed = embedMeta
+            o.autoSubs = r.subs == "auto"
+            var range: (Double, Double?)?
+            if let start = r.start {
+                let h = max(0, r.handles ?? 0)
+                var end: Double? = r.end.map { $0 + h }
+                if let d = info.duration, let e = end, e >= d - 0.5 { end = nil }    // past the end = to the end
+                range = (max(0, start - h), end)
+                o.exactCut = true
+            }
+            let job = Job(info: info, opts: o, range: range)
+            job.outDir = r.outDir
+            job.bridgeID = r.id
+            jobs.insert(job, at: 0)
+            writeBridgeStatus(job)
+            saveHistory()
+            pump()
+        }
+    }
+
+    /// The video's details for a panel request (the main window's preview is not involved).
+    private func bridgeFetch(_ u: String) async -> (VideoInfo?, String) {
+        await waitForUpdate()
+        var res = await fetchJSON(u, useCookies: true, clientStep: 0, track: false)
+        if res.obj == nil, case .cookies = classify(res.err, lastPP: nil) {
+            res = await fetchJSON(u, useCookies: false, clientStep: 0, track: false)
+        }
+        guard let obj = res.obj else {
+            if res.timedOut { return (nil, L("האתר לא ענה. בדוק את החיבור ונסה שוב.", "The site didn't answer. Check the connection and try again.")) }
+            return (nil, friendlyError(res.err, classify(res.err, lastPP: nil)))
+        }
+        if (obj["_type"] as? String) == "playlist" {
+            return (nil, L("פלייליסטים עוד לא נתמכים בפאנל. אפשר להוריד אותם בחלון של YTD.",
+                           "Playlists aren't supported in the panel yet. You can download them in the YTD window."))
+        }
+        var v = VideoInfo(json: obj, url: u)
+        if isYouTube(u), v.looksDegraded {
+            let alt = await fetchJSON(u, useCookies: true, clientStep: 1, track: false)
+            if let o2 = alt.obj {
+                var v2 = VideoInfo(json: o2, url: u)
+                if (v2.maxHeight ?? 0) > (v.maxHeight ?? 0) { v2.clientStep = 1; v = v2 }
+            }
+        }
+        if v.isLive || v.liveStatus == "is_upcoming" {
+            return (nil, L("שידורים חיים עוד לא נתמכים בפאנל. אפשר להקליט אותם בחלון של YTD.",
+                           "Live streams aren't supported in the panel yet. You can record them in the YTD window."))
+        }
+        return (v, "")
+    }
+
+    private func writeBridgeStatus(_ j: Job) {
+        guard let id = j.bridgeID else { return }
+        let state: String
+        switch j.state {
+        case .queued: state = "queued"
+        case .running: state = "running"
+        case .processing: state = "processing"
+        case .done: state = "done"
+        case .failed: state = "failed"
+        case .cancelled: state = "cancelled"
+        }
+        var d: [String: Any] = ["id": id, "state": state, "detail": j.detail, "url": j.info.url,
+                                "title": j.info.title, "uploader": j.info.uploader,
+                                "kind": j.opts.kind == .audio ? "audio" : "video",
+                                "chapters": j.info.chapters.map { ["title": $0.title, "start": $0.start, "end": $0.end] }]
+        if let p = j.progress { d["progress"] = p }
+        if let o = j.output { d["file"] = o }
+        if let v = j.info.id { d["videoID"] = v }
+        if let t = j.info.thumbnail { d["thumbnail"] = t.absoluteString }
+        if let u = j.info.uploadDate { d["uploadDate"] = u }
+        if let du = j.info.duration { d["duration"] = du }
+        if let r = j.range {
+            d["rangeStart"] = r.0
+            if let e = r.1 { d["rangeEnd"] = e }
+        }
+        writeBridge(id, d)
+    }
+
+    private func writeBridge(_ id: String, _ d: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) else { return }
+        let text = String(decoding: data, as: UTF8.self)
+        if bridgeLast[id] == text { return }
+        bridgeLast[id] = text
+        try? FileManager.default.createDirectory(atPath: Bridge.statusDir, withIntermediateDirectories: true)
+        try? data.write(to: URL(fileURLWithPath: Bridge.statusDir + "/" + id + ".json"), options: .atomic)
+    }
+}
+
+// MARK: - DaVinci Resolve panel (install)
+
+/// The panel's files ship inside YTD (Resources/DaVinciPlugin). Resolve only loads plugins from its own
+/// plugin folder (a system folder; it ignores links), so installing creates our folder there once, owned
+/// by the user — the only step that needs the admin password. After that YTD writes the files itself, and
+/// every YTD update refreshes the panel without asking again.
+enum ResolvePlugin {
+    static let id = "com.eliyahillel.ytd"
+    static let resolveRoot = "/Library/Application Support/Blackmagic Design/DaVinci Resolve"
+    static var systemDir: String { resolveRoot + "/Workflow Integration Plugins" }
+    static var dir: String { systemDir + "/" + id }
+    static var resolveInstalled: Bool {
+        FileManager.default.fileExists(atPath: "/Applications/DaVinci Resolve/DaVinci Resolve.app")
+    }
+    /// A link left by an early test build doesn't count: Resolve ignores links.
+    private static var isLink: Bool { (try? FileManager.default.destinationOfSymbolicLink(atPath: dir)) != nil }
+    static var installed: Bool { !isLink && FileManager.default.fileExists(atPath: dir + "/manifest.xml") }
+
+    /// Blackmagic's bridge library, from the user's own Resolve installation (not shipped with YTD).
+    private static var nodeLibrary: String? {
+        let base = resolveRoot + "/Developer/Workflow Integrations/Examples/"
+        return ["SamplePromisePlugin", "SamplePlugin", "CompatibleSamplePlugin"]
+            .map { base + $0 + "/WorkflowIntegration.node" }
+            .first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Writes the panel's files into its folder. nil = fine, otherwise what went wrong.
+    static func refreshFiles() -> String? {
+        let fm = FileManager.default
+        guard let src = Bundle.main.resourcePath.map({ $0 + "/DaVinciPlugin" }), fm.fileExists(atPath: src) else {
+            return L("קובצי הפאנל חסרים בתוך YTD", "The panel's files are missing from YTD")
+        }
+        guard let lib = nodeLibrary else {
+            return L("לא נמצא DaVinci Resolve Studio במחשב", "DaVinci Resolve Studio wasn't found on this Mac")
+        }
+        guard !isLink, fm.isWritableFile(atPath: dir) else { return L("אין הרשאה לתיקיית הפאנל", "No permission for the panel's folder") }
+        do {
+            for name in try fm.contentsOfDirectory(atPath: dir) { try fm.removeItem(atPath: dir + "/" + name) }
+            for name in try fm.contentsOfDirectory(atPath: src) { try fm.copyItem(atPath: src + "/" + name, toPath: dir + "/" + name) }
+            try fm.copyItem(atPath: lib, toPath: dir + "/WorkflowIntegration.node")
+            try? stamp.write(toFile: dir + "/.ytd-stamp", atomically: true, encoding: .utf8)
+        } catch {
+            return error.localizedDescription
+        }
+        return nil
+    }
+
+    /// Identifies this YTD build; the panel's files are rewritten only when it changes
+    /// (rewriting them on every launch pulled files from under a panel that was open).
+    private static var stamp: String {
+        let exe = Bundle.main.executablePath ?? ""
+        let date = (try? FileManager.default.attributesOfItem(atPath: exe))?[.modificationDate] as? Date
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        return version + " " + String(Int(date?.timeIntervalSince1970 ?? 0))
+    }
+    static var upToDate: Bool {
+        installed && (try? String(contentsOfFile: dir + "/.ytd-stamp", encoding: .utf8)) == stamp
+    }
+
+    /// Runs a shell line as admin (macOS asks for the password itself).
+    private static func asAdmin(_ line: String) -> String? {
+        let esc = line.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var err: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(esc)\" with administrator privileges")?.executeAndReturnError(&err)
+        guard let e = err else { return nil }
+        if (e[NSAppleScript.errorNumber] as? Int) == -128 { return L("בוטל", "Cancelled") }
+        return e[NSAppleScript.errorMessage] as? String ?? L("ההתקנה נכשלה", "The install failed")
+    }
+
+    private static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    static func install() -> String? {
+        if isLink || !FileManager.default.isWritableFile(atPath: dir) {
+            if let e = asAdmin("/bin/rm -f \(q(dir)); /bin/mkdir -p \(q(dir)) && /usr/sbin/chown \(getuid()):\(getgid()) \(q(dir))") { return e }
+        }
+        return refreshFiles()
+    }
+
+    static func uninstall() -> String? {
+        asAdmin("/bin/rm -rf \(q(dir))")
+    }
+}
+
+extension AppModel {
+    func installResolvePlugin() {
+        pluginNote = nil
+        if let e = ResolvePlugin.install() { pluginNote = e }
+        pluginInstalled = ResolvePlugin.installed
+    }
+
+    func uninstallResolvePlugin() {
+        pluginNote = nil
+        if let e = ResolvePlugin.uninstall() { pluginNote = e }
+        pluginInstalled = ResolvePlugin.installed
+    }
+
+    /// Keeps an installed panel in step with this YTD version.
+    func refreshResolvePlugin() {
+        guard ProcessInfo.processInfo.environment["YTD_SNAPSHOT"] == nil, ResolvePlugin.installed,
+              !ResolvePlugin.upToDate else { return }
+        _ = ResolvePlugin.refreshFiles()
+    }
+}
+
 // MARK: - Views
 
 struct ContentView: View {
@@ -3655,6 +4077,7 @@ struct ContentView: View {
                 SettingsView()      // test runs: the settings window's content, where snapshots can see it
             } else {
             if !m.missing.isEmpty { MissingToolsBanner() }
+            if m.missing.isEmpty && m.showGitHubOffer { GitHubYtdlpBanner() }
             InputSection()
                 .padding(.horizontal, 28)
                 .padding(.top, 24)
@@ -3694,6 +4117,51 @@ struct MissingToolsBanner: View {
         .padding(.horizontal, 28)
         .padding(.vertical, 12)
         .background(Color.orange.opacity(0.12))
+    }
+}
+
+/// Shown after a failed download when a newer yt-dlp is out but Homebrew doesn't have it yet.
+struct GitHubYtdlpBanner: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: m.githubJustInstalled ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+                .foregroundStyle(m.githubJustInstalled ? Color.green : Color.accentColor).font(.title3)
+            Text(message).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            if m.githubInstalling {
+                ProgressView().controlSize(.small)
+            } else if m.githubJustInstalled {
+                if m.jobs.contains(where: { $0.state == .failed }) {
+                    Button(L("נסה שוב את מה שנכשל", "Retry what failed")) { m.retryFailed(); m.githubBannerHidden = true }
+                        .controlSize(.large)
+                }
+            } else {
+                Button(L("עדכן מ-GitHub", "Update from GitHub")) { m.installYtdlpFromGitHub() }
+                    .controlSize(.large)
+            }
+            if !m.githubInstalling {
+                Button { m.githubBannerHidden = true } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help(L("סגור", "Close"))
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 12)
+        .background((m.githubJustInstalled ? Color.green : Color.accentColor).opacity(0.10))
+    }
+
+    private var message: String {
+        if m.githubInstalling { return L("מוריד את yt-dlp מ-GitHub…", "Downloading yt-dlp from GitHub…") }
+        if m.githubJustInstalled { return L("הותקנה גרסה \(m.version) של yt-dlp.", "yt-dlp is now version \(m.version).") }
+        if m.updateState == .githubFailed {
+            return L("ההורדה מ-GitHub נכשלה. יש חיבור לאינטרנט?", "The download from GitHub failed. Are you online?")
+        }
+        if case .notYet(let v) = m.updateState {
+            return L("יצאה גרסה חדשה של yt-dlp (\(v)) ועוד לא הגיעה ל-Homebrew. ייתכן שהיא מתקנת את הכשל.",
+                     "A new yt-dlp (\(v)) is out but hasn't reached Homebrew yet. It may fix the failure.")
+        }
+        return ""
     }
 }
 
@@ -4197,7 +4665,9 @@ struct SplitPills: View, Animatable {
     private var codecMenu: some View {
         Menu {
             Picker("", selection: $m.codec) {
-                ForEach(m.codecChoices, id: \.self) { Text(m.codecLabel($0)).tag($0) }
+                ForEach(m.codecChoices, id: \.self) { c in
+                    Text(m.codecLabel(c) + (c == m.originalCodec ? L(" (מקורי)", " (original)") : "")).tag(c)
+                }
             }
             .pickerStyle(.inline).labelsHidden()
         } label: { label(m.codecLabel(m.codec)) }
@@ -4432,6 +4902,11 @@ struct JobRow: View {
         .contentShape(Rectangle())
         .onHover { job.hovering = $0 }
         .onTapGesture(count: 2) { m.openFile(job) }
+        .onDrag {      // drag a finished file into DaVinci, Finder or any app
+            guard job.state == .done, let o = job.output, FileManager.default.fileExists(atPath: o),
+                  let p = NSItemProvider(contentsOf: URL(fileURLWithPath: o)) else { return NSItemProvider() }
+            return p
+        }
         .contextMenu {
             if job.state == .done {
                 Button(L("פתח", "Open")) { m.openFile(job) }
@@ -4607,6 +5082,31 @@ struct SettingsView: View {
                        "Only needed for age-restricted or members-only videos, or when YouTube asks whether you are a robot. YTD reads only YouTube and Google cookies from the profile, into a temporary file that's deleted after every download. A separate profile signed in to a secondary Google account is best: your main account stays out of it. The first time, macOS asks you to let YTD use the browser's key. Safari needs Full Disk Access, and with it yt-dlp reads all of Safari's cookies itself."))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                HStack(spacing: 10) {
+                    if m.pluginInstalled {
+                        Label(L("YTDavinci מותקן", "YTDavinci is installed"), systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+                        Spacer()
+                        Button(L("הסר", "Remove")) { m.uninstallResolvePlugin() }
+                    } else {
+                        Text(ResolvePlugin.resolveInstalled ? L("הורדה מתוך DaVinci, ישר לפרויקט", "Download from inside DaVinci, straight into the project")
+                                                            : L("DaVinci Resolve לא נמצא במחשב", "DaVinci Resolve wasn't found on this Mac"))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L("התקן את YTDavinci", "Install YTDavinci")) { m.installResolvePlugin() }
+                            .disabled(!ResolvePlugin.resolveInstalled)
+                    }
+                }
+                if let note = m.pluginNote {
+                    Label(note, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+            } header: {
+                Text("DaVinci Resolve")
+            } footer: {
+                Text(L("ל-DaVinci Resolve Studio. בהתקנה macOS מבקש סיסמת מנהל פעם אחת. אחרי ההתקנה פותחים מחדש את DaVinci, והפאנל נמצא ב-Workspace › Workflow Integrations › YTDavinci.",
+                       "For DaVinci Resolve Studio. macOS asks for an admin password once. Then restart DaVinci; the panel is in Workspace › Workflow Integrations › YTDavinci."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section(L("עדכונים", "Updates")) {
                 Toggle(L("בדוק עדכונים בכל פתיחה של האפליקציה", "Check for updates every time the app opens"), isOn: $m.autoUpdate)
                 HStack(spacing: 10) {
@@ -4635,6 +5135,11 @@ struct SettingsView: View {
                     case .available(let v):
                         Button(L("עדכן ל-\(v)", "Update to \(v)")) { m.installUpdate() }
                             .buttonStyle(.borderedProminent)
+                    case .notYet where m.failedRecently:
+                        Button(L("עדכן מ-GitHub", "Update from GitHub")) { m.installYtdlpFromGitHub() }
+                            .buttonStyle(.borderedProminent)
+                    case .githubFailed:
+                        Button(L("נסה שוב", "Try again")) { m.installYtdlpFromGitHub() }
                     default:
                         EmptyView()
                     }
@@ -4700,9 +5205,15 @@ extension SettingsView {
             Label(L("עודכן. עכשיו על הגרסה העדכנית ביותר (\(m.version))", "Updated. Now on the latest version (\(m.version))"),
                   systemImage: "checkmark.seal.fill").foregroundStyle(.green)
         case .notYet(let v):
-            Label(L("גרסה \(v) יצאה אבל עוד לא הגיעה ל-Homebrew. נסה שוב בעוד כמה שעות.",
-                    "Version \(v) is out but hasn't reached Homebrew yet. Try again in a few hours."),
+            Label(m.failedRecently
+                    ? L("גרסה \(v) יצאה אבל עוד לא הגיעה ל-Homebrew. אפשר לקחת אותה ישר מ-GitHub.",
+                        "Version \(v) is out but hasn't reached Homebrew yet. You can take it straight from GitHub.")
+                    : L("גרסה \(v) יצאה אבל עוד לא הגיעה ל-Homebrew. נסה שוב בעוד כמה שעות.",
+                        "Version \(v) is out but hasn't reached Homebrew yet. Try again in a few hours."),
                   systemImage: "clock").foregroundStyle(.orange)
+        case .githubFailed:
+            Label(L("ההורדה מ-GitHub נכשלה. יש חיבור לאינטרנט?", "The download from GitHub failed. Are you online?"),
+                  systemImage: "wifi.slash").foregroundStyle(.orange)
         case .failed:
             Label(L("הבדיקה נכשלה. יש חיבור לאינטרנט?", "Couldn't check. Are you online?"),
                   systemImage: "wifi.slash").foregroundStyle(.orange)

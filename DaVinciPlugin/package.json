@@ -1,0 +1,6 @@
+{
+    "name": "ytd-resolve",
+    "version": "1.0.0",
+    "description": "YTDavinci: the YTD panel for DaVinci Resolve Studio",
+    "main": "main.js"
+}

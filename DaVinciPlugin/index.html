@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: https:">
+    <title>YTDavinci</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header>
+        <div class="brand"><img src="icon.png" alt="" class="logo">YTDavinci</div>
+        <div id="where" class="where"></div>
+    </header>
+
+    <section class="top">
+        <form id="form" class="field">
+            <span class="lead" data-icon="link"></span>
+            <input id="url" type="text" spellcheck="false" autocomplete="off">
+            <button id="go" type="submit" class="primary"><span data-icon="down"></span><span id="goLabel"></span></button>
+        </form>
+        <div id="error" class="error hidden"></div>
+
+        <!-- what -->
+        <div class="row">
+            <div class="seg" id="kind">
+                <button type="button" data-v="video" class="iconly"><span data-icon="film"></span></button>
+                <button type="button" data-v="audio" class="iconly"><span data-icon="music"></span></button>
+            </div>
+            <select id="res"></select>
+            <select id="codec"></select>
+            <select id="afmt"></select>
+            <label class="chip" id="partChip"><input type="checkbox" id="part"><span data-icon="scissors"></span><span id="partLabel"></span></label>
+        </div>
+        <div id="partFields" class="part hidden">
+            <input id="start" type="text" placeholder="00:00">
+            <span class="dash">–</span>
+            <input id="end" type="text" placeholder="01:30">
+        </div>
+
+        <!-- where in the project -->
+        <div class="row nowrap">
+            <div class="seg wide" id="place">
+                <button type="button" data-v="end"><span data-icon="end"></span><span class="t"></span></button>
+                <button type="button" data-v="playhead"><span data-icon="playhead"></span><span class="t"></span></button>
+                <button type="button" data-v="pool"><span data-icon="pool"></span><span class="t"></span></button>
+            </div>
+            <select id="track" class="hidden"></select>
+        </div>
+
+        <!-- where on disk: the best guess, others one click away -->
+        <div class="folderwrap">
+            <button type="button" id="folderBtn" class="folderbtn">
+                <span id="folderIcon" class="lead"></span><span id="folder" class="path"></span><span data-icon="chevron" class="chev"></span>
+            </button>
+            <div id="folderMenu" class="menu hidden"></div>
+        </div>
+
+        <!-- set once, rarely changed -->
+        <button type="button" id="moreToggle" class="more">
+            <span data-icon="sliders"></span><span id="moreLabel"></span><span id="moreSummary" class="summary"></span><span data-icon="chevron" class="chev"></span>
+        </button>
+        <div id="more" class="morebox hidden">
+            <div class="row">
+                <label class="sel" id="subsSel"><span data-icon="cc"></span><select id="subs"></select></label>
+                <label class="sel"><span data-icon="bin"></span><select id="organize"></select></label>
+            </div>
+            <div class="row" id="timelineRow">
+                <label class="sel grow" id="scenesSel"><span data-icon="scenes"></span><select id="scenes"></select></label>
+                <label class="sel" id="retimeSel"><span data-icon="retime"></span><select id="retime"></select></label>
+            </div>
+        </div>
+    </section>
+    <div id="splitter" class="splitter"></div>
+
+    <section class="lower">
+        <div id="jobs" class="list"></div>
+        <div id="recentBox" class="hidden">
+            <button type="button" id="recentToggle" class="sectionhead">
+                <span data-icon="clock"></span><span id="recentLabel"></span><span id="recentCount" class="count"></span><span data-icon="chevron" class="chev"></span>
+            </button>
+            <div id="recent" class="list"></div>
+        </div>
+        <div id="empty" class="empty hidden"><span data-icon="down"></span></div>
+    </section>
+
+    <script src="renderer.js"></script>
+</body>
+</html>

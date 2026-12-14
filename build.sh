@@ -29,6 +29,7 @@ rm -rf "${APP:?}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$B/YTD" "$APP/Contents/MacOS/"
 cp "$B/AppIcon.icns" "$APP/Contents/Resources/"
+cp -R DaVinciPlugin "$APP/Contents/Resources/DaVinciPlugin"     # the DaVinci Resolve panel (installed from Settings)
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
