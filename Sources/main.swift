@@ -9,6 +9,9 @@ import SQLite3
 import CommonCrypto
 import Security
 import CryptoKit
+#if STANDALONE
+import Sparkle
+#endif
 
 // MARK: - External tools
 
@@ -23,10 +26,30 @@ enum Tools {
     }
     static var githubYtdlp: String { githubDir + "/yt-dlp_macos" }
 
+    /// The standalone build carries its tools inside the app: `Contents/Resources/bin` (ffmpeg, ffprobe, deno)
+    /// and `Contents/Resources/yt-dlp` (the official folder build of yt-dlp). Homebrew isn't needed then.
+    static let bundledBin: String? = {
+        guard let r = Bundle.main.resourcePath, FileManager.default.isExecutableFile(atPath: r + "/bin/ffmpeg") else { return nil }
+        return r + "/bin"
+    }()
+    static var isStandalone: Bool { bundledBin != nil }
+    static var bundledYtdlp: String? {
+        guard let r = Bundle.main.resourcePath else { return nil }
+        let p = r + "/yt-dlp/yt-dlp_macos"
+        return FileManager.default.isExecutableFile(atPath: p) ? p : nil
+    }
+
     static func find(_ name: String) -> String? {
         if name == "yt-dlp", FileManager.default.isExecutableFile(atPath: githubYtdlp) { return githubYtdlp }
+        if isStandalone {
+            if name == "yt-dlp", let p = bundledYtdlp { return p }
+            if let dir = bundledBin, FileManager.default.isExecutableFile(atPath: dir + "/" + name) { return dir + "/" + name }
+        }
         return findSystem(name)
     }
+
+    /// The yt-dlp that a newer GitHub copy replaces: the app's own (standalone) or Homebrew's.
+    static var baseYtdlp: String? { isStandalone ? bundledYtdlp : findSystem("yt-dlp") }
 
     /// The tool from Homebrew or the system, ignoring the GitHub copy of yt-dlp.
     static func findSystem(_ name: String) -> String? {
@@ -39,7 +62,8 @@ enum Tools {
 
     static var environment: [String: String] {
         var e = ProcessInfo.processInfo.environment
-        e["PATH"] = (searchPaths + [e["PATH"] ?? ""]).joined(separator: ":")
+        // the app's own tools first (yt-dlp finds deno and ffmpeg on the PATH)
+        e["PATH"] = ((bundledBin.map { [$0] } ?? []) + searchPaths + [e["PATH"] ?? ""]).joined(separator: ":")
         e["LC_ALL"] = "en_US.UTF-8"
         e["LANG"] = "en_US.UTF-8"
         e["PYTHONUNBUFFERED"] = "1"
@@ -163,6 +187,33 @@ func parseTime(_ raw: String) -> Double? {
         return s.split(separator: ":").reduce(0.0) { $0 * 60 + Double($1)! }
     }
     return nil
+}
+
+/// A clip time as the user types it. Digits only read like a clock without the colons (same as the
+/// YTDavinci panel): "12" → 0:12, "145" → 1:45, "13000" → 1:30:00 — the last two digits are seconds, the two
+/// before them minutes. Anything else as `parseTime` ("1:30", "1.5", "1m30s"). A `?t=90` in a link is *not*
+/// typed text and keeps meaning 90 seconds (`parseTime`).
+func parseTypedTime(_ raw: String) -> Double? {
+    let s = raw.replacingOccurrences(of: " ", with: "")
+    if !s.isEmpty, s.allSatisfy({ $0.isASCII && $0.isNumber }) {
+        let d = Array(String(repeating: "0", count: max(0, 6 - s.count)) + s)
+        let n = { (r: Range<Int>) in Double(String(d[r]))! }
+        return n(0..<(d.count - 4)) * 3600 + n((d.count - 4)..<(d.count - 2)) * 60 + n((d.count - 2)..<d.count)
+    }
+    return parseTime(raw)
+}
+
+/// How a clip time is shown in its field: 00:12, 01:45, 1:30:00 (fractions of a second are kept).
+func fieldTime(_ t: Double) -> String {
+    let whole = Int(t), h = whole / 3600, m = (whole % 3600) / 60, sec = whole % 60
+    var out = h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    let frac = t - Double(whole)
+    if frac > 0.0005 {
+        var f = String(format: "%.3f", frac)
+        while f.hasSuffix("0") { f.removeLast() }
+        out += String(f.dropFirst())          // ".5"
+    }
+    return out
 }
 
 func formatTime(_ t: Double) -> String {
@@ -1401,10 +1452,10 @@ struct TimeRange: Identifiable {
     /// (start, end?) in seconds, or nil if invalid. Empty start = 0, empty end = till the end.
     var parsed: (Double, Double?)? {
         let s: Double
-        if start.trimmed.isEmpty { s = 0 } else { guard let v = parseTime(start) else { return nil }; s = v }
+        if start.trimmed.isEmpty { s = 0 } else { guard let v = parseTypedTime(start) else { return nil }; s = v }
         let e = end.trimmed
         if e.isEmpty || e.lowercased() == "inf" { return (s, nil) }
-        guard let ev = parseTime(e), ev > s else { return nil }
+        guard let ev = parseTypedTime(e), ev > s else { return nil }
         return (s, ev)
     }
 }
@@ -1667,7 +1718,7 @@ final class AppModel: ObservableObject {
     @Published var githubJustInstalled = false
     /// The main-window offer: only after a download failed in the last hour and Homebrew doesn't have the new yt-dlp yet.
     var showGitHubOffer: Bool {
-        guard !githubBannerHidden else { return false }
+        guard !githubBannerHidden, !Tools.isStandalone else { return false }   // standalone takes GitHub's anyway
         if githubInstalling || githubJustInstalled { return true }
         guard failedRecently else { return false }
         switch updateState { case .notYet, .githubFailed: return true; default: return false }
@@ -1973,6 +2024,10 @@ final class AppModel: ObservableObject {
     // MARK: launch
 
     func onLaunch() {
+        #if STANDALONE
+        AppUpdater.start()
+        #endif
+        if Tools.isStandalone { releaseFromQuarantine() }
         clearCookieFiles()
         loadHistory()
         checkTools()
@@ -2068,6 +2123,11 @@ final class AppModel: ObservableObject {
                             "https://www.youtube.com/@Blender/", "https://www.youtube.com/channel/UC123",
                             "https://www.youtube.com/@Blender/streams", "hello world", "v1.2", ""] {
                     out += "  LINK [\(raw)] → \(normalizeLink(raw) ?? "nil")\n"
+                }
+                out += "  TOOLS standalone=\(Tools.isStandalone) " + ["yt-dlp", "ffmpeg", "ffprobe", "deno"].map { "\($0)=\(Tools.find($0) ?? "nil")" }.joined(separator: " ") + "\n"
+                out += "  PATH \(Tools.environment["PATH"] ?? "")\n"
+                for raw in ["12", "145", "90", "1230", "13000", "1:30", "01:45", "1.5", "1m30s", "inf", "abc", "0"] {
+                    out += "  TIME [\(raw)] → \(parseTypedTime(raw).map { "\($0) = \(fieldTime($0))" } ?? "nil")\n"
                 }
                 let errs: [(String, String?)] = [
                     ("ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies", nil),
@@ -2322,10 +2382,10 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    /// Removes the GitHub copy once Homebrew's (or the system's) yt-dlp is at least as new.
+    /// Removes the GitHub copy once Homebrew's (or the system's, or — standalone — the app's own) yt-dlp is at least as new.
     private func dropGitHubYtdlpIfCaughtUp() async {
         let gh = Tools.githubYtdlp
-        guard FileManager.default.isExecutableFile(atPath: gh), let sys = Tools.findSystem("yt-dlp") else { return }
+        guard FileManager.default.isExecutableFile(atPath: gh), let sys = Tools.baseYtdlp else { return }
         let ghVersion = (await runProcess(gh, ["--version"])).out.trimmed
         let sysVersion = (await runProcess(sys, ["--version"])).out.trimmed
         guard !sysVersion.isEmpty, sysVersion >= ghVersion else { return }
@@ -2334,6 +2394,26 @@ final class AppModel: ObservableObject {
         }
         try? FileManager.default.removeItem(atPath: Tools.githubDir)
         version = await currentVersion()
+    }
+
+    /// Standalone build: a downloaded app is quarantined, and so is every tool inside it. Once the user has opened
+    /// it (Open Anyway), take the flag off the whole bundle so the tools inside run without a Gatekeeper check each
+    /// (the owner accepted this for the cask too). An app still running from where it was downloaded is
+    /// "translocated" to a read-only copy: it can't update itself there, so ask to move it to Applications.
+    private func releaseFromQuarantine() {
+        let path = Bundle.main.bundlePath
+        if path.contains("/AppTranslocation/") {
+            guard ProcessInfo.processInfo.environment["YTD_SNAPSHOT"] == nil else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let a = NSAlert()
+                a.messageText = L("כדאי להעביר את YTD לתיקיית היישומים", "Move YTD to the Applications folder")
+                a.informativeText = L("גרור את YTD לתיקיית Applications ופתח אותו משם — אחרת הוא לא יוכל להתעדכן.",
+                                      "Drag YTD into Applications and open it from there — otherwise it can't update itself.")
+                a.runModal()
+            }
+            return
+        }
+        Task.detached { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/xattr"), arguments: ["-dr", "com.apple.quarantine", path]) }
     }
 
     // MARK: updating YTD itself
@@ -2349,6 +2429,7 @@ final class AppModel: ObservableObject {
     /// How Homebrew installed this copy, if it did (so the update button can update it in place):
     /// the cask puts the ready-made app in /Applications, the older formula built it inside the Cellar.
     var brewKind: BrewKind? {
+        if Tools.isStandalone { return nil }        // updates itself with Sparkle, even if a cask was installed before
         let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
         if path.contains("/Cellar/ytd/") { return .formula }
         if path == "/Applications/YTD.app", let brew = Tools.find("brew") {
@@ -2358,6 +2439,8 @@ final class AppModel: ObservableObject {
         return nil
     }
     var brewInstalled: Bool { brewKind != nil }
+    /// This copy can update itself in place (Homebrew, or Sparkle in the standalone build).
+    var canSelfUpdate: Bool { brewInstalled || Tools.isStandalone }
 
     /// "1.0.10" is newer than "1.0.9".
     static func isNewer(_ a: String, than b: String) -> Bool {
@@ -2392,6 +2475,10 @@ final class AppModel: ObservableObject {
     /// Homebrew copy: upgrade in place and relaunch. Any other copy: open the project page.
     func installAppUpdate() {
         guard case .available = appUpdate else { return }
+        #if STANDALONE
+        AppUpdater.check()         // Sparkle shows the new version, downloads, checks its signature, installs, reopens
+        return
+        #endif
         guard let kind = brewKind, let brew = Tools.find("brew") else {
             if let u = URL(string: "https://github.com/\(Self.appRepo)") { NSWorkspace.shared.open(u) }
             return
@@ -2460,7 +2547,11 @@ final class AppModel: ObservableObject {
         updating = true
         updateNote = L("בודק עדכונים…", "Checking for updates…")
         let before = await currentVersion()
-        if let brew = Tools.find("brew"), (await runProcess(brew, ["list", "--versions", "yt-dlp"])).status == 0 {
+        if Tools.isStandalone {
+            // no Homebrew here: a newer yt-dlp comes straight from GitHub (checked against its SHA2-256SUMS);
+            // ffmpeg and deno are updated with the app itself
+            if let latest = await latestReleaseTag(), latest > before { _ = await downloadGitHubYtdlp() }
+        } else if let brew = Tools.find("brew"), (await runProcess(brew, ["list", "--versions", "yt-dlp"])).status == 0 {
             if force { _ = await runProcess(brew, ["update", "--quiet"]) }
             var pkgs = ["yt-dlp"]
             if (await runProcess(brew, ["list", "--versions", "deno"])).status == 0 { pkgs.append("deno") }
@@ -2664,7 +2755,7 @@ final class AppModel: ObservableObject {
         guard let t = parseTime(raw), t > 0 else { return }
         if let d = info?.duration, t >= d - 0.5 { return }
         useRanges = true
-        ranges = [TimeRange(start: formatTime(t), end: "")]
+        ranges = [TimeRange(start: fieldTime(t), end: "")]
     }
 
     // MARK: queue
@@ -2883,14 +2974,14 @@ final class AppModel: ObservableObject {
     // MARK: chapters
 
     func addChapter(_ c: Chapter) {
-        let r = TimeRange(start: formatTime(c.start), end: formatTime(c.end))
+        let r = TimeRange(start: fieldTime(c.start), end: fieldTime(c.end))
         if ranges.count == 1, ranges[0].start.trimmed.isEmpty, ranges[0].end.trimmed.isEmpty { ranges = [r] }
         else { ranges.append(r) }
     }
 
     func addAllChapters() {
         guard let cs = info?.chapters, !cs.isEmpty else { return }
-        ranges = cs.map { TimeRange(start: formatTime($0.start), end: formatTime($0.end)) }
+        ranges = cs.map { TimeRange(start: fieldTime($0.start), end: fieldTime($0.end)) }
     }
 
     /// If a clip covers exactly one chapter, the file is named after that chapter.
@@ -4697,6 +4788,24 @@ struct SplitPills: View, Animatable {
     }
 }
 
+/// A clip-time field: when you leave it (or press Enter) what you typed is written out as a time — 12 → 00:12.
+struct ClockField: View {
+    let placeholder: String
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(placeholder, text: $text)
+            .focused($focused)
+            .onSubmit(tidy)
+            .onChange(of: focused) { _, now in if !now { tidy() } }
+    }
+
+    private func tidy() {
+        if let t = parseTypedTime(text) { text = fieldTime(t) }
+    }
+}
+
 struct RangeEditor: View {
     @EnvironmentObject var m: AppModel
 
@@ -4706,9 +4815,9 @@ struct RangeEditor: View {
                 HStack(spacing: 10) {
                     Image(systemName: "scissors").foregroundStyle(Color.accentColor)
                     Text(L("מ-", "From"))
-                    TextField("0:00", text: $r.start).frame(width: 96)
+                    ClockField(placeholder: "00:00", text: $r.start).frame(width: 96)
                     Text(L("עד", "to"))
-                    TextField(L("הסוף", "end"), text: $r.end).frame(width: 96)
+                    ClockField(placeholder: L("הסוף", "end"), text: $r.end).frame(width: 96)
                     if let problem = m.rangeProblem(r) {
                         Label(problem, systemImage: "exclamationmark.circle").foregroundStyle(.red)
                     } else if let p = r.parsed {
@@ -5000,7 +5109,7 @@ struct FooterBar: View {
                     Label(L("גרסה \(v) זמינה · עדכן", "Version \(v) is out · Update"), systemImage: "arrow.down.circle.fill")
                 }
                 .foregroundStyle(Color.accentColor)
-                .help(m.brewInstalled ? L("מעדכן ופותח את האפליקציה מחדש", "Updates and reopens the app")
+                .help(m.canSelfUpdate ? L("מעדכן ופותח את האפליקציה מחדש", "Updates and reopens the app")
                                       : L("פותח את דף הפרויקט", "Opens the project page"))
             case .installing:
                 HStack(spacing: 6) {
@@ -5117,7 +5226,7 @@ struct SettingsView: View {
                     case .checking, .installing:
                         ProgressView().controlSize(.small)
                     case .available:
-                        Button(m.brewInstalled ? L("עדכן ופתח מחדש", "Update & reopen") : L("לדף הפרויקט", "Project page")) {
+                        Button(m.canSelfUpdate ? L("עדכן ופתח מחדש", "Update & reopen") : L("לדף הפרויקט", "Project page")) {
                             m.installAppUpdate()
                         }
                         .buttonStyle(.borderedProminent)
@@ -5555,6 +5664,35 @@ struct RecipeCard: View {
     }
 }
 
+// MARK: - Sparkle (standalone build)
+
+#if STANDALONE
+/// Updates of the standalone app: Sparkle reads the appcast (Info.plist `SUFeedURL`, a GitHub release asset),
+/// checks the EdDSA signature against `SUPublicEDKey`, replaces the app and reopens it. YTD's own check shows the
+/// "version X is out" line; pressing it opens Sparkle's window. Sparkle's own scheduled checks are off.
+@MainActor
+enum AppUpdater {
+    final class Delegate: NSObject, SPUUpdaterDelegate {
+        /// Test hook: YTD_FEED=<url> reads another appcast (a local one in tests).
+        func feedURLString(for updater: SPUUpdater) -> String? { ProcessInfo.processInfo.environment["YTD_FEED"] }
+    }
+    static let delegate = Delegate()
+    static var controller: SPUStandardUpdaterController?
+
+    static func start() {
+        let env = ProcessInfo.processInfo.environment
+        // test runs leave Sparkle alone unless a test feed is given
+        guard env["YTD_SNAPSHOT"] == nil || env["YTD_FEED"] != nil else { return }
+        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: delegate, userDriverDelegate: nil)
+        if env["YTD_SPARKLECHECK"] != nil {          // test hook: open Sparkle's check after 3s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { check() }
+        }
+    }
+
+    static func check() { controller?.checkForUpdates(nil) }
+}
+#endif
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -5588,6 +5726,19 @@ struct YTDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = AppModel()
 
+    init() {
+        // Test hook: a test build may carry its test environment inside (Contents/Resources/ytd-test-env,
+        // KEY=VALUE lines; build.sh YTD_TEST_ENV), so it stays a test run even when Sparkle reopens it after an
+        // update without any environment. Real builds don't have the file.
+        if let p = Bundle.main.path(forResource: "ytd-test-env", ofType: nil),
+           let text = try? String(contentsOfFile: p, encoding: .utf8) {
+            for line in text.split(separator: "\n") {
+                let kv = line.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2 { setenv(kv[0], kv[1], 1) }
+            }
+        }
+    }
+
     var body: some Scene {
         Window("YTD", id: "main") {
             ContentView()
@@ -5598,6 +5749,11 @@ struct YTDApp: App {
         .defaultSize(width: 760, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            #if STANDALONE
+            CommandGroup(after: .appInfo) {
+                Button(L("בדוק אם יש עדכונים…", "Check for Updates…")) { AppUpdater.check() }
+            }
+            #endif
         }
 
         Settings {

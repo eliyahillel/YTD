@@ -182,7 +182,9 @@ async function resolveCuts(p, mp, clip, srcStart, srcEnd, say, L) {
 /// than one too few). Same input and output as resolveCuts. Runs in the background, nothing in Resolve changes.
 const SCENE_THRESHOLD = 0.2;
 function ffmpegPath() {
-    return ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].find((f) => fs.existsSync(f));
+    // the standalone YTD carries its own ffmpeg; otherwise Homebrew's
+    return ['/Applications/YTD.app/Contents/Resources/bin/ffmpeg', path.join(os.homedir(), 'Applications/YTD.app/Contents/Resources/bin/ffmpeg'),
+            '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].find((f) => fs.existsSync(f));
 }
 function ffmpegCuts(file, fps, srcStart, srcEnd, L) {
     const ff = ffmpegPath();

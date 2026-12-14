@@ -7,6 +7,13 @@ A native macOS app for downloading YouTube videos and audio, built on
 
 ## Install
 
+**Without Homebrew** — download [YTD.dmg](https://github.com/eliyahillel/YTD/releases/latest/download/YTD.dmg),
+drag YTD into Applications and open it. It carries yt-dlp, ffmpeg and deno inside and updates itself.
+The app isn't notarized yet, so the first time macOS blocks it: System Settings → Privacy & Security →
+**Open Anyway**. Licenses of the bundled programs: [LICENSES-standalone.txt](LICENSES-standalone.txt).
+
+**With Homebrew:**
+
 ```bash
 brew install --cask eliyahillel/tap/ytd
 ```

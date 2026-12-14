@@ -1,0 +1,17 @@
+YTD — the standalone build carries these programs inside the app (Contents/Resources) and runs them as
+separate programs. Each keeps its own license:
+
+yt-dlp 2026.12.12 — The Unlicense (public domain).
+  https://github.com/yt-dlp/yt-dlp  (the official "yt-dlp_macos" folder build; it includes Python and its
+  libraries under their own licenses, listed inside the build)
+
+FFmpeg 9.1 (ffmpeg, ffprobe) — GNU General Public License version 3 (built with --enable-gpl --enable-version3).
+  Binaries: Martin Riedl's FFmpeg build server, https://ffmpeg.martin-riedl.de/
+  Source of this exact version: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  Build configuration and library versions: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/versions.txt
+  License text: https://www.gnu.org/licenses/gpl-3.0.txt
+  On request, the developer of YTD will provide the complete corresponding source for these binaries.
+
+Deno 2.9.9 — MIT License. https://github.com/denoland/deno
+
+Sparkle 2.11.0 (the update framework) — MIT License. https://github.com/sparkle-project/Sparkle

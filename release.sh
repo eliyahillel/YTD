@@ -10,6 +10,10 @@ TAP="homebrew-tap"          # the tap repo lives inside this workspace (git-igno
 FORMULA="$TAP/Formula/ytd.rb"
 CASK="$TAP/Casks/ytd.rb"
 gh auth status >/dev/null 2>&1 || { echo "gh is not signed in: run  gh auth login"; exit 1; }
+# the standalone app's updates are signed with the EdDSA key in the login keychain (Sparkle's generate_keys);
+# its public half is in SPARKLE_PUBLIC_KEY and goes into the app
+[[ -s SPARKLE_PUBLIC_KEY ]] || { echo "no SPARKLE_PUBLIC_KEY: run  vendor/Sparkle/bin/generate_keys"; exit 1; }
+[[ -x vendor/Sparkle/bin/sign_update ]] || ./vendor.sh
 
 echo "$V" > VERSION
 ./build.sh                                   # make sure it still compiles (and update your own copy)
@@ -23,7 +27,39 @@ DIST="$(mktemp -d)"
 ./build.sh --dest "$DIST"
 ZIP="$DIST/YTD-$V.zip"
 ditto -c -k --keepParent "$DIST/YTD.app" "$ZIP"
-gh release create "v$V" "$ZIP" --repo eliyahillel/YTD --title "YTD $V" --notes "brew install --cask eliyahillel/tap/ytd"
+gh release create "v$V" "$ZIP" --repo eliyahillel/YTD --title "YTD $V" --notes "Without Homebrew: download **YTD.dmg** below, drag YTD to Applications, then the first time: System Settings → Privacy & Security → Open Anyway. It updates itself.
+
+With Homebrew: \`brew install --cask eliyahillel/tap/ytd\`"
+
+# the standalone app (no Homebrew needed): YTD.dmg for people (same name every release, so
+# …/releases/latest/download/YTD.dmg always works), a zip + appcast.xml for Sparkle's updates
+SA="$(mktemp -d)"
+./build.sh --standalone --dest "$SA"
+SZIP="$DIST/YTD-$V-standalone.zip"
+ditto -c -k --keepParent "$SA/YTD.app" "$SZIP"
+DMGSRC="$(mktemp -d)"
+ditto "$SA/YTD.app" "$DMGSRC/YTD.app"
+ln -s /Applications "$DMGSRC/Applications"
+hdiutil create -volname YTD -srcfolder "$DMGSRC" -ov -format UDZO "$DIST/YTD.dmg" >/dev/null
+SIG=$(vendor/Sparkle/bin/sign_update "$SZIP")          # → sparkle:edSignature="…" length="…"
+cat > "$DIST/appcast.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>YTD</title>
+    <item>
+      <title>YTD $V</title>
+      <sparkle:version>$V</sparkle:version>
+      <sparkle:shortVersionString>$V</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://github.com/eliyahillel/YTD/releases/tag/v$V</sparkle:releaseNotesLink>
+      <pubDate>$(LC_ALL=C date -R)</pubDate>
+      <enclosure url="https://github.com/eliyahillel/YTD/releases/download/v$V/YTD-$V-standalone.zip" $SIG type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>
+XML
+gh release upload "v$V" "$SZIP" "$DIST/YTD.dmg" "$DIST/appcast.xml" --repo eliyahillel/YTD
 ZSHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
 sed -i '' -e "s|^  version \".*\"|  version \"$V\"|" -e "s|^  sha256 \".*\"|  sha256 \"$ZSHA\"|" "$CASK"
 
