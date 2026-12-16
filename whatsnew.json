@@ -1,0 +1,62 @@
+{
+  "versions": [
+    {
+      "version": "1.2.1",
+      "date": "2026-12-16",
+      "items": [
+        {
+          "icon": "sparkles",
+          "he": "מה חדש: אחרי עדכון מופיעה שורה עם מה שהשתנה, ואפשר לראות אותו גם לפני שמעדכנים",
+          "en": "What's new: after an update a line shows what changed, and you can see it before updating too"
+        },
+        {
+          "icon": "clock.arrow.circlepath",
+          "he": "אפשר לחזור לשינויים של גרסאות קודמות — בשורה של מה חדש ובהגדרות › עדכונים",
+          "en": "Changes in earlier versions are there too — in the What's new line and in Settings › Updates"
+        }
+      ]
+    },
+    {
+      "version": "1.2.0",
+      "date": "2026-12-14",
+      "items": [
+        {
+          "icon": "shippingbox",
+          "he": "גרסה עצמאית בלי Homebrew: מורידים קובץ אחד, והיא מתעדכנת לבד",
+          "en": "A standalone version without Homebrew: one download, and it updates itself"
+        },
+        {
+          "icon": "scissors",
+          "he": "זמני קטע מהירים: מקלידים 145 ומקבלים 01:45",
+          "en": "Faster clip times: type 145 and get 01:45"
+        }
+      ]
+    },
+    {
+      "version": "1.1.0",
+      "date": "2026-12-14",
+      "items": [
+        {
+          "icon": "film",
+          "he": "פאנל ל-DaVinci Resolve Studio: מדביקים קישור, והסרטון נכנס לפרויקט — לטיימליין או ל-Media Pool",
+          "en": "A DaVinci Resolve Studio panel: paste a link and the video lands in your project — on the timeline or in the Media Pool"
+        },
+        {
+          "icon": "square.split.2x1",
+          "he": "ב-DaVinci: חיתוך אוטומטי לשוטים, וכתוביות שנכנסות ישר מתחת לקליפ",
+          "en": "In DaVinci: automatic cuts into shots, and subtitles placed right under the clip"
+        },
+        {
+          "icon": "arrow.down.circle",
+          "he": "הורדה נכשלה ו-Homebrew עוד לא קיבל את ה-yt-dlp החדש? אפשר לקחת אותו ישר מ-GitHub",
+          "en": "A download failed and Homebrew doesn't have the new yt-dlp yet? Take it straight from GitHub"
+        },
+        {
+          "icon": "tag",
+          "he": "תפריט הקידוד מסמן איזה קידוד הוא המקורי באיכות הכי גבוהה",
+          "en": "The codec menu marks which codec is the original at the best quality"
+        }
+      ]
+    }
+  ]
+}

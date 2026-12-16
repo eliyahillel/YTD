@@ -165,6 +165,42 @@ enum Lang {
 
 func L(_ he: String, _ en: String) -> String { Lang.hebrew ? he : en }
 
+// MARK: - What's new
+
+/// One version's notes for people who use the app (not the developer's changelog in PROJECT.md):
+/// `whatsnew.json` in the repo, shipped inside the app and attached to every GitHub release.
+struct WhatsNewItem: Decodable {
+    let icon: String      // an SF Symbol
+    let he: String
+    let en: String
+    var text: String { L(he, en) }
+}
+struct WhatsNewVersion: Decodable, Identifiable {
+    let version: String
+    let date: String?
+    let items: [WhatsNewItem]
+    var id: String { version }
+}
+enum WhatsNew {
+    /// The newest release's copy; it lists every version, so an older app can show what it would get.
+    static let remoteURL = "https://github.com/eliyahillel/YTD/releases/latest/download/whatsnew.json"
+
+    static func decode(_ data: Data) -> [WhatsNewVersion] {
+        struct File: Decodable { let versions: [WhatsNewVersion] }
+        return ((try? JSONDecoder().decode(File.self, from: data))?.versions ?? [])
+            .sorted { AppModel.isNewer($0.version, than: $1.version) }      // newest first
+    }
+    static var bundled: [WhatsNewVersion] {
+        guard let p = Bundle.main.path(forResource: "whatsnew", ofType: "json"),
+              let d = FileManager.default.contents(atPath: p) else { return [] }
+        return decode(d)
+    }
+    /// Versions after `after` (nil = none) up to and including `upTo`.
+    static func between(_ list: [WhatsNewVersion], after: String?, upTo: String) -> [WhatsNewVersion] {
+        list.filter { v in !AppModel.isNewer(v.version, than: upTo) && (after.map { a in AppModel.isNewer(v.version, than: a) } ?? true) }
+    }
+}
+
 // MARK: - Time helpers
 
 func parseTime(_ raw: String) -> Double? {
@@ -1716,6 +1752,18 @@ final class AppModel: ObservableObject {
     @Published var githubBannerHidden = false
     @Published var githubInstalling = false
     @Published var githubJustInstalled = false
+    /// What's new: the line at the top of the main window, after an update (`updated`) or before one (`preview`).
+    enum WhatsNewMode: Equatable { case updated(String), preview(String) }
+    @Published var whatsNewMode: WhatsNewMode?
+    @Published var whatsNewEntries: [WhatsNewVersion] = []
+    @Published var whatsNewOpen = false
+    /// Notes of the versions an available update would bring (fetched from the new release).
+    @Published var previewNotes: [WhatsNewVersion] = []
+    /// Every version up to the available one (the new release's whole list), for "Earlier versions" in the preview.
+    @Published var previewAll: [WhatsNewVersion] = []
+    /// The banner lists every version, not only the new ones.
+    @Published var whatsNewShowAll = false
+    @Published var settingsWhatsNew = false
     /// The main-window offer: only after a download failed in the last hour and Homebrew doesn't have the new yt-dlp yet.
     var showGitHubOffer: Bool {
         guard !githubBannerHidden, !Tools.isStandalone else { return false }   // standalone takes GitHub's anyway
@@ -2039,6 +2087,7 @@ final class AppModel: ObservableObject {
         }
         startBridge()
         refreshResolvePlugin()
+        offerWhatsNewAfterUpdate()
         if let tag = ProcessInfo.processInfo.environment["YTD_NOTYET"] {    // test hook: pretend Homebrew lags behind `tag`
             updateState = .notYet(tag)
             if ProcessInfo.processInfo.environment["YTD_GHINSTALL"] != nil {   // …and press "Update from GitHub"
@@ -2416,6 +2465,77 @@ final class AppModel: ObservableObject {
         Task.detached { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/xattr"), arguments: ["-dr", "com.apple.quarantine", path]) }
     }
 
+    // MARK: what's new
+
+    private var isTestRun: Bool { ProcessInfo.processInfo.environment["YTD_SNAPSHOT"] != nil }
+
+    /// On launch: if this version is newer than the last one whose notes were seen, offer them (one line, folded).
+    /// A new install shows nothing. The first version with this feature can't know what came before, so an
+    /// existing user (yt-dlp has been checked before) sees this version's notes only.
+    /// Notes already read in the preview before updating aren't offered again.
+    func offerWhatsNewAfterUpdate() {
+        let env = ProcessInfo.processInfo.environment, d = UserDefaults.standard, current = appVersion
+        let seen = env["YTD_WHATSNEWSEEN"] ?? d.string(forKey: "whatsNewSeen")       // test hook: pretend this was seen last
+        if seen == nil && d.object(forKey: "lastUpdate") == nil && env["YTD_WHATSNEWSEEN"] == nil { markWhatsNewSeen(); return }
+        if let s = seen, !Self.isNewer(current, than: s) { return }
+        if let p = d.string(forKey: "whatsNewPreviewed"), !Self.isNewer(current, than: p), env["YTD_WHATSNEWSEEN"] == nil {
+            markWhatsNewSeen(); return
+        }
+        let list = WhatsNew.between(WhatsNew.bundled, after: seen ?? WhatsNew.bundled.dropFirst().first?.version, upTo: current)
+        guard !list.isEmpty else { markWhatsNewSeen(); return }
+        whatsNewEntries = list
+        whatsNewMode = .updated(current)
+        whatsNewOpen = env["YTD_WHATSNEWOPEN"] != nil
+        whatsNewShowAll = env["YTD_WHATSNEWOPEN"] == "all"
+    }
+
+    private func markWhatsNewSeen() {
+        guard !isTestRun else { return }          // test runs never write settings
+        UserDefaults.standard.set(appVersion, forKey: "whatsNewSeen")
+    }
+
+    func toggleWhatsNew() {
+        withAnimation(.easeOut(duration: 0.2)) { whatsNewOpen.toggle(); if !whatsNewOpen { whatsNewShowAll = false } }
+        if whatsNewOpen, case .updated = whatsNewMode { markWhatsNewSeen() }
+    }
+
+    func closeWhatsNew() {
+        if case .updated = whatsNewMode { markWhatsNewSeen() }
+        withAnimation(.easeOut(duration: 0.2)) { whatsNewMode = nil; whatsNewOpen = false; whatsNewShowAll = false }
+    }
+
+    /// Before updating: the new release's notes for the versions between this one and `latest`.
+    private func fetchPreviewNotes(upTo latest: String) async {
+        let env = ProcessInfo.processInfo.environment
+        guard let url = URL(string: env["YTD_WHATSNEWURL"] ?? WhatsNew.remoteURL),     // test hook: another file
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              url.isFileURL || (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+        let all = WhatsNew.decode(data)
+        previewNotes = WhatsNew.between(all, after: appVersion, upTo: latest)
+        previewAll = WhatsNew.between(all, after: nil, upTo: latest)
+        if env["YTD_WHATSNEWOPEN"] == "preview" { showPreview() }
+    }
+
+    /// What the open banner lists: the new versions, or with "Earlier versions" every version there is.
+    var whatsNewShown: [WhatsNewVersion] {
+        guard whatsNewShowAll else { return whatsNewEntries }
+        if case .preview = whatsNewMode { return previewAll }
+        return WhatsNew.between(WhatsNew.bundled, after: nil, upTo: appVersion)
+    }
+    /// More versions exist than the ones offered.
+    var whatsNewHasEarlier: Bool {
+        let all: [WhatsNewVersion]
+        if case .preview = whatsNewMode { all = previewAll } else { all = WhatsNew.between(WhatsNew.bundled, after: nil, upTo: appVersion) }
+        return all.count > whatsNewEntries.count
+    }
+
+    func showPreview() {
+        guard case .available(let v) = appUpdate, !previewNotes.isEmpty else { return }
+        whatsNewEntries = previewNotes
+        withAnimation(.easeOut(duration: 0.2)) { whatsNewMode = .preview(v); whatsNewOpen = true }
+        if !isTestRun { UserDefaults.standard.set(v, forKey: "whatsNewPreviewed") }
+    }
+
     // MARK: updating YTD itself
 
     static let appRepo = "eliyahillel/YTD"
@@ -2443,7 +2563,7 @@ final class AppModel: ObservableObject {
     var canSelfUpdate: Bool { brewInstalled || Tools.isStandalone }
 
     /// "1.0.10" is newer than "1.0.9".
-    static func isNewer(_ a: String, than b: String) -> Bool {
+    nonisolated static func isNewer(_ a: String, than b: String) -> Bool {
         let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
         for i in 0..<max(x.count, y.count) {
             let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
@@ -2470,6 +2590,7 @@ final class AppModel: ObservableObject {
         appUpdate = .checking
         guard let latest = await latestAppVersion() else { appUpdate = .failed; return }
         appUpdate = Self.isNewer(latest, than: appVersion) ? .available(latest) : .upToDate
+        if case .available(let v) = appUpdate { await fetchPreviewNotes(upTo: v) }
     }
 
     /// Homebrew copy: upgrade in place and relaunch. Any other copy: open the project page.
@@ -4169,12 +4290,15 @@ struct ContentView: View {
             } else {
             if !m.missing.isEmpty { MissingToolsBanner() }
             if m.missing.isEmpty && m.showGitHubOffer { GitHubYtdlpBanner() }
+            if m.whatsNewMode != nil { WhatsNewBanner() }
             InputSection()
                 .padding(.horizontal, 28)
                 .padding(.top, 24)
                 .padding(.bottom, 22)
             Divider()
             DownloadsList()
+                .frame(maxHeight: .infinity)
+                .clipped()          // a banner on top must never push the list over the footer
             FooterBar()
             }
         }
@@ -4212,6 +4336,96 @@ struct MissingToolsBanner: View {
 }
 
 /// Shown after a failed download when a newer yt-dlp is out but Homebrew doesn't have it yet.
+/// The versions' notes: an icon and one line per change; a small version heading when there are several.
+struct WhatsNewList: View {
+    let versions: [WhatsNewVersion]
+    var alwaysHeadings = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(versions) { v in
+                VStack(alignment: .leading, spacing: 8) {
+                    if versions.count > 1 || alwaysHeadings {
+                        Text(L("גרסה \(v.version)", "Version \(v.version)"))
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    ForEach(v.items.indices, id: \.self) { i in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Image(systemName: v.items[i].icon).foregroundStyle(Color.accentColor).frame(width: 20)
+                            Text(v.items[i].text).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One line at the top of the main window: "YTD is now version X" after an update, "What's new in X" before one.
+/// Folded; "What's new" opens the notes in place (never a window in the way of paste → Enter).
+struct WhatsNewBanner: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles").foregroundStyle(Color.accentColor).font(.title3)
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Button(m.whatsNewOpen ? L("הסתר", "Hide") : L("מה חדש", "What's new")) { m.toggleWhatsNew() }
+                Button { m.closeWhatsNew() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help(L("סגור", "Close"))
+            }
+            if m.whatsNewOpen {
+                // several skipped versions can be long: scroll inside the line instead of pushing the window apart
+                ScrollView {
+                    WhatsNewList(versions: m.whatsNewShown, alwaysHeadings: m.whatsNewShowAll)
+                        .padding(.leading, 36)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: listHeight)
+                .transition(.opacity)
+                HStack {
+                    if m.whatsNewHasEarlier {
+                        Button(m.whatsNewShowAll ? L("רק מה שחדש", "Only what's new") : L("גרסאות קודמות", "Earlier versions")) {
+                            withAnimation(.easeOut(duration: 0.2)) { m.whatsNewShowAll.toggle() }
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.leading, 36)
+                    }
+                    Spacer()
+                    if case .preview = m.whatsNewMode {
+                        Button(m.canSelfUpdate ? L("עדכן ופתח מחדש", "Update & reopen") : L("לדף הפרויקט", "Project page")) {
+                            m.installAppUpdate()
+                            m.closeWhatsNew()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 12)
+        .background(Color.accentColor.opacity(0.08))
+    }
+
+    /// About the list's own height (a line ≈ 26pt, a version heading ≈ 26pt), never more than 190pt.
+    private var listHeight: CGFloat {
+        let shown = m.whatsNewShown
+        let rows = shown.reduce(0) { $0 + $1.items.count }
+        let heads = shown.count > 1 || m.whatsNewShowAll ? shown.count : 0
+        return min(190, CGFloat(rows) * 26 + CGFloat(heads) * 26)
+    }
+
+    private var title: String {
+        switch m.whatsNewMode {
+        case .updated(let v): return L("האפליקציה עודכנה לגרסה \(v)", "YTD is now version \(v)")
+        case .preview(let v): return L("מה חדש בגרסה \(v)", "What's new in version \(v)")
+        case nil: return ""
+        }
+    }
+}
+
 struct GitHubYtdlpBanner: View {
     @EnvironmentObject var m: AppModel
     var body: some View {
@@ -5111,6 +5325,10 @@ struct FooterBar: View {
                 .foregroundStyle(Color.accentColor)
                 .help(m.canSelfUpdate ? L("מעדכן ופותח את האפליקציה מחדש", "Updates and reopens the app")
                                       : L("פותח את דף הפרויקט", "Opens the project page"))
+                if !m.previewNotes.isEmpty && m.whatsNewMode == nil {
+                    Button(L("מה חדש?", "What's new?")) { m.showPreview() }
+                        .help(L("מה תקבל בעדכון, לפני שמעדכנים", "What the update brings, before you update"))
+                }
             case .installing:
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
@@ -5222,6 +5440,14 @@ struct SettingsView: View {
                     Text("YTD").fontWeight(.semibold).frame(width: 52, alignment: .leading)
                     appStatus
                     Spacer()
+                    Button(L("מה חדש", "What's new")) { m.settingsWhatsNew = true }
+                        .popover(isPresented: $m.settingsWhatsNew) {
+                            ScrollView {        // every version, newest first
+                                WhatsNewList(versions: WhatsNew.bundled, alwaysHeadings: true)
+                                    .padding(18)
+                            }
+                            .frame(width: 400, height: 360)
+                        }
                     switch m.appUpdate {
                     case .checking, .installing:
                         ProgressView().controlSize(.small)

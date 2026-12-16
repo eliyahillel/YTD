@@ -49,6 +49,7 @@ rm -rf "${APP:?}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$B/YTD" "$APP/Contents/MacOS/"
 cp "$B/AppIcon.icns" "$APP/Contents/Resources/"
+cp whatsnew.json "$APP/Contents/Resources/"     # "What's new" for people who update (see release.sh)
 cp -R DaVinciPlugin "$APP/Contents/Resources/DaVinciPlugin"     # the DaVinci Resolve panel (installed from Settings)
 SPARKLE_KEYS=""
 if (( STANDALONE )); then

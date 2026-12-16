@@ -14,6 +14,8 @@ gh auth status >/dev/null 2>&1 || { echo "gh is not signed in: run  gh auth logi
 # its public half is in SPARKLE_PUBLIC_KEY and goes into the app
 [[ -s SPARKLE_PUBLIC_KEY ]] || { echo "no SPARKLE_PUBLIC_KEY: run  vendor/Sparkle/bin/generate_keys"; exit 1; }
 [[ -x vendor/Sparkle/bin/sign_update ]] || ./vendor.sh
+# what's new for people who update (shown in the app before and after updating, in Sparkle's window and here)
+./whatsnew.py check "$V"
 
 echo "$V" > VERSION
 ./build.sh                                   # make sure it still compiles (and update your own copy)
@@ -27,7 +29,11 @@ DIST="$(mktemp -d)"
 ./build.sh --dest "$DIST"
 ZIP="$DIST/YTD-$V.zip"
 ditto -c -k --keepParent "$DIST/YTD.app" "$ZIP"
-gh release create "v$V" "$ZIP" --repo eliyahillel/YTD --title "YTD $V" --notes "Without Homebrew: download **YTD.dmg** below, drag YTD to Applications, then the first time: System Settings → Privacy & Security → Open Anyway. It updates itself.
+gh release create "v$V" "$ZIP" --repo eliyahillel/YTD --title "YTD $V" --notes "$(./whatsnew.py markdown "$V")
+
+## Install
+
+Without Homebrew: download **YTD.dmg** below, drag YTD to Applications, then the first time: System Settings → Privacy & Security → Open Anyway. It updates itself.
 
 With Homebrew: \`brew install --cask eliyahillel/tap/ytd\`"
 
@@ -52,14 +58,17 @@ cat > "$DIST/appcast.xml" <<XML
       <sparkle:version>$V</sparkle:version>
       <sparkle:shortVersionString>$V</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/eliyahillel/YTD/releases/tag/v$V</sparkle:releaseNotesLink>
+      <description xml:lang="he"><![CDATA[$(./whatsnew.py html "$V" he)]]></description>
+      <description xml:lang="en"><![CDATA[$(./whatsnew.py html "$V" en)]]></description>
+      <description><![CDATA[$(./whatsnew.py html "$V" en)]]></description>
       <pubDate>$(LC_ALL=C date -R)</pubDate>
       <enclosure url="https://github.com/eliyahillel/YTD/releases/download/v$V/YTD-$V-standalone.zip" $SIG type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
 XML
-gh release upload "v$V" "$SZIP" "$DIST/YTD.dmg" "$DIST/appcast.xml" --repo eliyahillel/YTD
+cp whatsnew.json "$DIST/whatsnew.json"       # …/latest/download/whatsnew.json: older apps preview the update
+gh release upload "v$V" "$SZIP" "$DIST/YTD.dmg" "$DIST/appcast.xml" "$DIST/whatsnew.json" --repo eliyahillel/YTD
 ZSHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
 sed -i '' -e "s|^  version \".*\"|  version \"$V\"|" -e "s|^  sha256 \".*\"|  sha256 \"$ZSHA\"|" "$CASK"
 
