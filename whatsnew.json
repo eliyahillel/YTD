@@ -1,5 +1,102 @@
 {
+  "about": "Written by sync.mjs from shared/whatsnew.json. Edit that one.",
   "versions": [
+    {
+      "version": "1.3.0",
+      "date": "2026-12-28",
+      "items": [
+        {
+          "icon": "text.append",
+          "he": "כמה קישורים בהדבקה אחת יורדים אחד אחרי השני",
+          "en": "Several links in one paste download one after the other"
+        },
+        {
+          "icon": "checklist",
+          "he": "בוחרים אילו סרטונים להוריד מתוך פלייליסט",
+          "en": "Choose which videos of a playlist to download"
+        },
+        {
+          "icon": "doc.text",
+          "he": "הורדת הטקסט בלבד: כתוביות, או תמלול נקי לקריאה",
+          "en": "Get only the text: subtitles, or a clean transcript to read"
+        },
+        {
+          "icon": "film.stack",
+          "he": "גוררים לחלון סרטון מהמחשב כדי להמיר אותו, להקטין אותו או להוציא ממנו MP3",
+          "en": "Drag a video from your computer onto the window to convert it, shrink it or take an MP3 out of it"
+        },
+        {
+          "icon": "globe",
+          "he": "סרטון מדובב יורד תמיד בשפת המקור, ואפשר לבחור שפה אחרת",
+          "en": "A dubbed video always downloads in its original language, and you can pick another one"
+        },
+        {
+          "icon": "paperplane",
+          "he": "\"קטן לשליחה\" נשאר מתחת לגודל שתבחר, למשל 25 מ״ב",
+          "en": "\"Small, for sharing\" stays under the size you choose, such as 25 MB"
+        },
+        {
+          "icon": "keyboard",
+          "he": "קיצור מקלדת שפותח את YTD מכל תוכנה, עם הקישור שהעתקת. מפעילים אותו בהגדרות",
+          "en": "A keyboard shortcut that opens YTD from any program, with the link you copied. Turn it on in Settings"
+        },
+        {
+          "icon": "flask",
+          "he": "כשיוטיוב משתנה וההורדה נכשלת, אפשר להתקין בלחיצה את גרסת הפיתוח של yt-dlp ולנסות שוב",
+          "en": "When YouTube changes and downloads fail, one click installs the development build of yt-dlp and tries again"
+        },
+        {
+          "icon": "magnifyingglass",
+          "he": "חיפוש ברשימת ההורדות, וכפתור לדיווח על תקלה",
+          "en": "Search in the downloads list, and a button to report a problem"
+        },
+        {
+          "icon": "externaldrive",
+          "he": "שמירה לכונן חיצוני עובדת: הורדות לכונני exFAT כבר לא נעצרות בטענה שאין מקום",
+          "en": "Saving to an external drive works: downloads to exFAT drives no longer stop claiming there's no space"
+        },
+        {
+          "icon": "captions.bubble",
+          "he": "כתוביות בעברית מיוטיוב יורדות, ובקטע הן מתוזמנות לפי הקטע",
+          "en": "Hebrew subtitles from YouTube download, and a clip's subtitles are timed to the clip"
+        },
+        {
+          "icon": "lock.shield",
+          "he": "התחברות דרך כרום עובדת שוב, וקוראת רק עוגיות של יוטיוב וההתחברות לגוגל, בלי Gmail או Drive",
+          "en": "Signing in through Chrome works again, and reads only YouTube and Google sign-in cookies, not Gmail or Drive"
+        },
+        {
+          "icon": "dot.radiowaves.left.and.right",
+          "he": "הקלטת שידור חי נשמרת גם כשיוצאים מהאפליקציה או כשהשידור מתנתק, ולא עוצרת הורדות אחרות",
+          "en": "A live recording is kept even when you quit or the stream drops, and no longer holds up other downloads"
+        },
+        {
+          "icon": "play.square.stack",
+          "he": "קישור לערוץ פותח את הסרטונים שלו, גם כשהוא הועתק מכפתור השיתוף",
+          "en": "A channel link opens its videos, also when copied from the Share button"
+        },
+        {
+          "icon": "macwindow",
+          "he": "אפשר לסגור את החלון באמצע הורדה ולחזור אליה",
+          "en": "You can close the window during a download and come back to it"
+        },
+        {
+          "icon": "scissors",
+          "he": "לקטע מסרטון עם פרקים יש אורך נכון, ושני קטעים עם שם דומה נשמרים בנפרד",
+          "en": "A clip from a video with chapters has the right length, and two clips with similar names are saved separately"
+        },
+        {
+          "icon": "list.number",
+          "he": "פלייליסטים מוצגים לפי הסדר, מהראשון לאחרון, והתור לא נתקע יותר אחרי עיבוד במתקדם",
+          "en": "Playlists show in order, first to last, and the queue no longer stalls after an Advanced processing step"
+        },
+        {
+          "icon": "film",
+          "he": "ב-DaVinci: קטע עם זמן התחלה בלבד נכנס נכון, אודיו בנקודת הסמן מוצא ערוץ פנוי, ובשורה שנכשלה יש כפתור \"נסה שוב\"",
+          "en": "In DaVinci: a part with only a start time comes in right, audio at the playhead finds a free track, and a failed row has a Retry button"
+        }
+      ]
+    },
     {
       "version": "1.2.1",
       "date": "2026-12-16",

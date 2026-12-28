@@ -23,6 +23,11 @@
     };
     const { hebrew, settings, pending, link } = await api.init();
     const L = (h, e) => (hebrew ? h : e);
+    /// The words for showing a file where it is; `inside` a sentence.
+    const showIt = (inside) => {
+        const t = /Mac/.test(navigator.platform) ? L('הצג ב-Finder', 'Show in Finder') : L('הצג בתיקייה', 'Show in folder');
+        return inside ? t[0].toLowerCase() + t.slice(1) : t;
+    };
     document.documentElement.lang = hebrew ? 'he' : 'en';
     document.documentElement.dir = hebrew ? 'rtl' : 'ltr';
     let s = Object.assign({}, settings);
@@ -53,6 +58,7 @@
         cancelled: '<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>',
         clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
         plus: '<path d="M12 5v14M5 12h14"/>',
+        retry: '<path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.5"/><path d="M20 4v4.5h-4.5"/>',
         sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
     };
     const ico = (n) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${P[n] || ''}</svg>`;
@@ -164,9 +170,12 @@
     $('moreToggle').addEventListener('click', () => save({ more: !s.more }));
 
     // ---------- project line and save folder ----------
-    let project = '';
+    let project = '', lastCtxSig = '';
     async function refreshContext() {
         const c = await api.context();
+        const sig = JSON.stringify(c);
+        if (sig === lastCtxSig) return;
+        lastCtxSig = sig;
         $('where').classList.toggle('off', !c.ok);
         if (!c.ok) { $('where').textContent = L('אין פרויקט פתוח ב-DaVinci', 'No project open in DaVinci'); return; }
         lastCtx = c;
@@ -183,15 +192,15 @@
     window.addEventListener('focus', refreshContext);
     setInterval(refreshContext, 4000);
 
-    function tilde(p) { return p.replace(/^\/Users\/[^/]+/, '~'); }
+    function tilde(p) { return p.replace(/^(\/Users\/[^/]+|[A-Z]:\\Users\\[^\\]+)/i, '~'); }
     /// The end of a long path is what tells folders apart: …/Client Job/YTD
     function shortPath(p, max = 48) {
         const t = tilde(p);
         if (t.length <= max) return t;
-        const parts = t.split('/');
-        let out = parts.slice(-2).join('/');
-        for (let i = parts.length - 3; i >= 0 && out.length + parts[i].length < max - 4; i--) out = parts[i] + '/' + out;
-        return '…/' + out;
+        const sep = t.includes('\\') ? '\\' : '/', parts = t.split(sep);
+        let out = parts.slice(-2).join(sep);
+        for (let i = parts.length - 3; i >= 0 && out.length + parts[i].length < max - 4; i--) out = parts[i] + sep + out;
+        return '…' + sep + out;
     }
     function folderMenu() {
         const m = $('folderMenu');
@@ -214,7 +223,7 @@
         }
         m.appendChild(Object.assign(document.createElement('div'), { className: 'sep' }));
         item('folderAdd', L('תיקייה אחרת…', 'Another folder…'), '', () => api.chooseFolder()).querySelector('.path').style.direction = 'inherit';
-        item('reveal', L('הצג ב-Finder', 'Show in Finder'), '', () => api.reveal(lastCtx.folder)).querySelector('.path').style.direction = 'inherit';
+        item('reveal', showIt(), '', () => api.reveal(lastCtx.folder)).querySelector('.path').style.direction = 'inherit';
     }
     function closeFolderMenu() { $('folderMenu').classList.add('hidden'); $('folderBtn').classList.remove('open'); }
     $('folderBtn').addEventListener('click', (e) => {
@@ -256,8 +265,13 @@
         $('splitter').classList.add('drag');
         document.body.classList.add('dragging');
         const move = (ev) => { top.style.height = clampTop(h0 + ev.clientY - y0) + 'px'; };
+        let ended = false;
         const up = () => {
+            if (ended) return;
+            ended = true;
             $('splitter').removeEventListener('pointermove', move);
+            $('splitter').removeEventListener('pointerup', up);
+            $('splitter').removeEventListener('pointercancel', up);
             $('splitter').classList.remove('drag');
             document.body.classList.remove('dragging');
             s.splitAt = top.offsetHeight / room();
@@ -265,6 +279,7 @@
         };
         $('splitter').addEventListener('pointermove', move);
         $('splitter').addEventListener('pointerup', up, { once: true });
+        $('splitter').addEventListener('pointercancel', up, { once: true });
     });
     $('splitter').addEventListener('dblclick', () => { s.splitAt = null; api.saveSettings({ splitAt: null }); applySplit(); });
     tip($('splitter'), L('גרור כדי לשנות גודל · לחיצה כפולה: ברירת מחדל', 'Drag to resize · double-click: default'));
@@ -338,7 +353,7 @@
         const r = await api.download(req);
         $('go').disabled = false;
         if (!r.ok) { showError(r.error); return; }
-        addJob(r.id, url, s.kind);
+        addJob(r.id, url, s.kind, req);
         $('url').value = '';
         $('part').checked = false;
         $('start').value = ''; $('end').value = '';
@@ -366,7 +381,7 @@
     // ---------- pictures ----------
     /// Fills a .thumb: the video's picture (from the site while downloading, then from the file), a note for audio.
     async function setThumb(el, { url, file, audio }) {
-        const show = (src) => { el.style.backgroundImage = `url("${src}")`; el.classList.remove('none'); };
+        const show = (src) => { el.style.backgroundImage = `url(${JSON.stringify(src)})`; el.classList.remove('none'); };
         el.innerHTML = audio ? ico('music') : '';
         if (url && el.dataset.src !== url) { el.dataset.src = url; show(url); }
         if (file && !el.dataset.file) {
@@ -382,18 +397,29 @@
     function empty() {
         $('empty').classList.toggle('hidden', !!(rows.size || recentCount));
     }
-    function addJob(id, url, kind) {
+    function addJob(id, url, kind, req = null) {
         const el = document.createElement('div');
         el.className = 'job';
         el.dataset.kind = kind || '';
+        el._req = req;
         el.innerHTML = `<div class="thumb none"></div>
             <div class="body">
-                <div class="line"><span class="state"></span><span class="title"></span><button class="iconbtn bare x">${ico('x')}</button></div>
+                <div class="line"><span class="state"></span><span class="title"></span><button class="iconbtn bare retry hidden">${ico('retry')}</button><button class="iconbtn bare x">${ico('x')}</button></div>
                 <div class="bar busy"><i></i></div><div class="detail"></div><div class="facts hidden"></div><div class="warn hidden"></div>
             </div>`;
         el.querySelector('.title').textContent = url;
         el.querySelector('.detail').textContent = L('שולח ל-YTD…', 'Sending to YTD…');
         setThumb(el.querySelector('.thumb'), { audio: kind === 'audio' });
+        const retryBtn = el.querySelector('.retry');
+        tip(retryBtn, L('נסה שוב', 'Try again'));
+        retryBtn.addEventListener('click', async () => {
+            if (!el._req) return;
+            showError('');
+            const r = await api.download(el._req);
+            if (!r.ok) { showError(r.error); return; }
+            el.remove(); rows.delete(id);
+            addJob(r.id, el._req.url, el._req.kind, el._req);
+        });
         tip(el.querySelector('.x'), L('בטל', 'Cancel'));
         el.querySelector('.x').addEventListener('click', () => {
             if (!el.dataset.finished) { api.cancel(id); return; }
@@ -442,10 +468,12 @@
         const x = el.querySelector('.x');
         x.classList.toggle('hidden', j.state === 'importing');
         tip(x, finished ? L('הסר מהרשימה', 'Remove from the list') : L('בטל', 'Cancel'));
+        const retryBtn = el.querySelector('.retry');
+        if (retryBtn) retryBtn.classList.toggle('hidden', !(j.state === 'failed' && el._req));
         if (finished) el.dataset.finished = '1';
         if (j.state === 'imported' && j.file) {
             el.ondblclick = () => api.reveal(j.file);
-            el.title = L('לחיצה כפולה: הצג ב-Finder', 'Double-click: show in Finder');
+            el.title = L('לחיצה כפולה: ', 'Double-click: ') + showIt(true);
         }
     });
 
@@ -469,7 +497,7 @@
             const el = document.createElement('div');
             el.className = 'recent';
             el.draggable = true;
-            el.title = L('גרור לטיימליין · לחיצה כפולה: הצג ב-Finder', 'Drag onto the timeline · double-click: show in Finder');
+            el.title = L('גרור לטיימליין · לחיצה כפולה: ', 'Drag onto the timeline · double-click: ') + showIt(true);
             el.innerHTML = `<div class="thumb none"></div><div class="text"><span class="title"></span><span class="meta"></span></div>
                             <button class="iconbtn add">${ico('plus')}</button>`;
             el.querySelector('.title').textContent = r.title;
@@ -508,7 +536,7 @@
     refreshContext();
     refreshRecent();
     empty();
-    for (const p of pending || []) addJob(p.id, p.url);      // downloads that were running when the panel was closed
+    for (const p of pending || []) addJob(p.id, p.url, p.kind, p.req || null);      // downloads that were running when the panel was closed
     offerLink(link);
     $('url').focus();
     if (preview) {      // sample rows, to see every state

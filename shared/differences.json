@@ -1,0 +1,206 @@
+{
+  "about": "What is on one side on purpose, each group with its reason. ./sync.mjs fails on any other interface text or parameter that only one app has. Texts are listed by their English; {} is whatever is filled in, and @ stands for how a long text begins.",
+  "texts": [
+    {
+      "why": "Only the Mac app works with Homebrew, and has kinds of installation that differ in how they update",
+      "mac": [
+        "Installing {}…",
+        "Install failed. Try in Terminal: brew install {}",
+        "Homebrew didn't install the new version",
+        "Install Homebrew",
+        "Install",
+        "Project page",
+        "Opens the project page",
+        "Update from GitHub",
+        "yt-dlp is now version {}.",
+        "Retry what failed",
+        "A new yt-dlp ({}) is out but hasn't reached Homebrew yet. It may fix the failure.",
+        "Version {} is out but hasn't reached Homebrew yet. You can take it straight from GitHub.",
+        "Version {} is out but hasn't reached Homebrew yet. Try again in a few hours.",
+        "New version: {}. This copy doesn't self-update, so update it from the project page.",
+        "yt-dlp is not installed",
+        "Missing components: {}"
+      ]
+    },
+    {
+      "why": "A Mac app has to sit in Applications to update itself",
+      "mac": [
+        "Move YTD to the Applications folder",
+        "Drag YTD into Applications and open it from there — otherwise it can't update itself."
+      ]
+    },
+    {
+      "why": "On the Mac yt-dlp's program is replaced, so it waits for a running recording; on Windows every version has a folder of its own",
+      "mac": [
+        "Version {} will be installed when the live recording ends"
+      ]
+    },
+    {
+      "why": "The Mac app installs its own update through Sparkle, which has its own window; the Windows app does it by itself and says how it went",
+      "win": [
+        "Update failed · Try again",
+        "the last update didn't finish. Windows or an antivirus may have blocked the installer",
+        "the download failed",
+        "the download stopped in the middle",
+        "the update's file isn't the right one",
+        "the DaVinci panel is still using YTD. Try again when it is done",
+        "Windows or an antivirus didn't let the installer start",
+        "Download page"
+      ]
+    },
+    {
+      "why": "Signing in: the Mac reads the browser's own cookies with Keychain; Windows doesn't let other programs read Chrome's, so YTD opens a window of its own",
+      "mac": [
+        "No browser profile found",
+        "Access to the browser's key in Keychain wasn't allowed",
+        "The browser's key wasn't found in Keychain",
+        "Couldn't decrypt the cookies",
+        "Couldn't read the cookie database: {}",
+        "Couldn't read the account from the browser. Try another browser, or allow access when macOS asks.",
+        "@Only needed for age-restricted"
+      ],
+      "win": [
+        "Couldn't read Firefox's cookies:",
+        "Couldn't read the account from the browser. Try another browser, or sign in again in Settings.",
+        "The {} window closed before the sign-in was finished",
+        "{} wasn't found on this computer",
+        "The sign-in window is already open",
+        "You haven't signed in through {} yet",
+        "No account is signed in to {}. Sign in again in Settings.",
+        "The sign-in window is still open. Close it when you are done.",
+        "The browser didn't answer",
+        "The browser closed before answering",
+        "Sign in to YouTube in the {} window",
+        "When you are done, close that window and YTD continues by itself.",
+        "Sign in in the window that opened, then close it",
+        "Signed in through {}",
+        "Sign out",
+        "Not signed in yet",
+        "Sign in…",
+        "@Only needed for age-restricted"
+      ]
+    },
+    {
+      "why": "Files on Windows can be held by another program, and an antivirus may block or remove YTD's tools",
+      "win": [
+        "Windows or your antivirus didn't let yt-dlp run. Allow YTD in the antivirus and try again.",
+        "Another program is holding the file (a player, antivirus, cloud sync). Close it and try again.",
+        "Another program is holding the file. Retrying in {}s…",
+        "yt-dlp is missing. Your antivirus may have removed it.",
+        "Missing components: {}. Your antivirus may have removed them.",
+        "Repair",
+        "The panel is open in DaVinci right now. Close it and try again."
+      ]
+    },
+    {
+      "why": "The same message in each system's own words (System Settings, Finder, this Mac, its keys, its chip and players)",
+      "mac": [
+        "Can't save to {}. Choose another folder, or allow the app in System Settings → Privacy & Security → Files and Folders.",
+        "Show in Finder",
+        "Settings (⌘,)",
+        "DaVinci Resolve wasn't found on this Mac",
+        "@For DaVinci Resolve Studio. macOS",
+        "{} in H.264 has to be converted on your Mac, which is slow. For a fast download pick 1080p, or VP9/AV1.",
+        "H.264 opens in every app. VP9 and AV1 go up to 4K without conversion, but not every app can open them (QuickTime can't play VP9).",
+        "A large file that edits smoothly in DaVinci Resolve, Final Cut and Premiere. Encoded by the Mac's chip, so it's fast.",
+        "About the same quality in half the space. Opens on every Apple device."
+      ],
+      "win": [
+        "Can't save to {}. Choose another folder, or allow YTD in Windows Security → Ransomware protection.",
+        "Show in folder",
+        "Settings (Ctrl+,)",
+        "DaVinci Resolve wasn't found on this computer",
+        "{} in H.264 has to be converted on your computer, which is slow. For a fast download pick 1080p, or VP9/AV1.",
+        "H.264 opens in every app. VP9 and AV1 go up to 4K without conversion, but not every app can open them.",
+        "A large file that edits smoothly in DaVinci Resolve and Premiere. Converted on the processor, so it takes a while.",
+        "About the same quality in half the space. Opens on recent phones and TVs. On Windows you may need a player such as VLC."
+      ]
+    },
+    {
+      "why": "macOS gives these by itself (the edit menu, names of controls for screen readers, the count on the Dock icon), or they are put together differently in the code",
+      "mac": [
+        "Choose",
+        "Checking for updates…",
+        "Just updated",
+        "Up to date",
+        "Download {}",
+        "Advanced · {}"
+      ],
+      "win": [
+        "Cut",
+        "Paste",
+        "Select all",
+        "{} downloads",
+        "Link",
+        "Start",
+        "End",
+        "Remove clip",
+        "File type",
+        "part",
+        "done by YTD when the download ends",
+        "An internal YTD error. Copy the log and send it to the developer."
+      ]
+    },
+    {
+      "why": "With the global shortcut on, a closed window leaves the Mac app in the Dock, as Mac apps do; on Windows YTD moves next to the clock, and says so once",
+      "mac": [
+        "Copy a link in the browser and press the shortcut: YTD comes to the front with the link and the download options, and Enter downloads. While this is on, closing the window leaves YTD open in the Dock."
+      ],
+      "win": [
+        "Copy a link in the browser and press the shortcut: YTD comes to the front with the link and the download options, and Enter downloads. While this is on, closing the window leaves YTD next to the clock.",
+        "Open YTD",
+        "YTD keeps running in the background",
+        "So the keyboard shortcut works. To quit, use the icon next to the clock."
+      ]
+    }
+  ],
+  "parameters": [
+    {
+      "why": "Homebrew's own",
+      "mac": [
+        "--cask",
+        "--formula",
+        "--versions"
+      ]
+    },
+    {
+      "why": "Safari is read by yt-dlp itself",
+      "mac": [
+        "--cookies-from-browser"
+      ]
+    },
+    {
+      "why": "Written as a pattern in the Windows code",
+      "mac": [
+        "--write-all-thumbnails"
+      ]
+    },
+    {
+      "why": "The browser YTD opens for signing in, the helper that stops a recording, the installer's and YTD's own switches",
+      "win": [
+        "--user-data-dir",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+        "--use-mock-keychain",
+        "--new-window",
+        "--headless",
+        "--remote-debugging-pipe",
+        "--disable-extensions",
+        "--no-config",
+        "--no-lock",
+        "--allow-ffi",
+        "--updated",
+        "--force-run",
+        "--background",
+        "--ytd-upload-date"
+      ]
+    },
+    {
+      "why": "Python on Windows would otherwise write in the old local encoding",
+      "win": [
+        "--encoding"
+      ]
+    }
+  ]
+}

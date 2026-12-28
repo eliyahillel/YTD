@@ -16,7 +16,9 @@ while (( $# )); do
         *) echo "unknown option: $1"; exit 1 ;;
     esac
 done
-VERSION="${YTD_VERSION:-$(cat VERSION)}"     # YTD_VERSION: tests only (an "older" or "newer" build)
+# The version being worked on: the newest entry of "What's new". In a release it is the same as VERSION (release.sh checks).
+NEXT="$(sed -n '/"version"/{s/.*"version": *"\([0-9.]*\)".*/\1/p;q;}' whatsnew.json)"
+VERSION="${YTD_VERSION:-${NEXT:-$(cat VERSION)}}"     # YTD_VERSION: tests only (an "older" or "newer" build)
 APP="$DEST/YTD.app"
 BUNDLE_ID="${YTD_BUNDLE_ID:-local.ytdownloader}"
 FEED="https://github.com/eliyahillel/YTD/releases/latest/download/appcast.xml"
@@ -33,7 +35,7 @@ fi
 
 echo "→ Compiling app$( (( STANDALONE )) && echo ' (standalone)')"
 swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macos14.0 \
-    "${EXTRA[@]}" Sources/main.swift -o "$B/YTD"
+    "${EXTRA[@]}" Sources/YTD/*.swift -o "$B/YTD"
 
 echo "→ Drawing icon"
 swiftc -swift-version 5 -O Sources/makeicon.swift -o "$B/makeicon"
@@ -51,13 +53,14 @@ cp "$B/YTD" "$APP/Contents/MacOS/"
 cp "$B/AppIcon.icns" "$APP/Contents/Resources/"
 cp whatsnew.json "$APP/Contents/Resources/"     # "What's new" for people who update (see release.sh)
 cp -R DaVinciPlugin "$APP/Contents/Resources/DaVinciPlugin"     # the DaVinci Resolve panel (installed from Settings)
+sed -i '' "s|<Version>.*</Version>|<Version>$VERSION</Version>|" "$APP/Contents/Resources/DaVinciPlugin/manifest.xml"
 SPARKLE_KEYS=""
 if (( STANDALONE )); then
     mkdir -p "$APP/Contents/Frameworks"
     ditto vendor/Sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"   # ditto keeps its symlinks
     ditto vendor/bin "$APP/Contents/Resources/bin"
     ditto vendor/yt-dlp "$APP/Contents/Resources/yt-dlp"
-    cp LICENSES-standalone.txt "$APP/Contents/Resources/"
+    cp LICENSES-standalone.txt GPL-3.0.txt "$APP/Contents/Resources/"
     SPARKLE_KEYS="<key>SUFeedURL</key><string>$FEED</string>
     <key>SUPublicEDKey</key><string>$PUBKEY</string>
     <key>SUEnableAutomaticChecks</key><false/>"

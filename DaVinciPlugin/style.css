@@ -8,7 +8,7 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body {
-    background: var(--bg); color: var(--text); font: 13px -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+    background: var(--bg); color: var(--text); font: 13px -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", sans-serif;
     display: flex; flex-direction: column; overflow: hidden; -webkit-user-select: none; user-select: none;
 }
 .hidden { display: none !important; }

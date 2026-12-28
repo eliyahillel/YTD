@@ -6,6 +6,7 @@ AGENTS.md
 CLAUDE.md
 GEMINI.md
 PROJECT.md
+SYNC.md
 .agent/
 
 # downloaded tools for the standalone build (./vendor.sh)

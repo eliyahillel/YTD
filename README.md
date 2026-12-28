@@ -34,13 +34,14 @@ ln -sf "$(brew --prefix)/opt/ytd/YTD.app" ~/Applications/
 
 ## Features
 
-- Pick resolution and codec (H.264, VP9, AV1) from what the video actually offers
+- Pick resolution and codec (H.264, VP9, AV1) from what the video actually offers, marking the site's original codec
 - MP3 / M4A audio, subtitles, thumbnail, description, embedded metadata and cover
-- Clips by time range or chapter, whole playlists into a numbered folder
+- Clips by time range (`145` → `01:45`) or chapter, whole playlists into a numbered folder
 - Live stream recording, download history, duplicate detection
-- Automatic recovery from network drops, YouTube blocks, broken files and stalls
+- Automatic recovery from network drops, YouTube blocks, broken files and stalls (plus direct GitHub yt-dlp fallback when Homebrew lags)
+- **YTDavinci** panel for DaVinci Resolve Studio: download straight into your project, automatic scene-cut detection, subtitle tracks under the clip, frame-rate smoothing, smart folder suggestions, and recent downloads
 - Advanced: any yt-dlp parameter (or paste a whole command), a visual format picker, and ffmpeg processing after the download (ProRes, HEVC, loudness, GIF, or your own command), with recent and pinned commands
-- Updates itself through Homebrew from inside the app
+- In-app self-updates (Sparkle for standalone, Homebrew for cask/formula) with before- and after-update "What's new" notes
 
 ## Build from source
 

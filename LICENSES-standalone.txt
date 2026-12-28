@@ -9,7 +9,7 @@ FFmpeg 9.1 (ffmpeg, ffprobe) — GNU General Public License version 3 (built wit
   Binaries: Martin Riedl's FFmpeg build server, https://ffmpeg.martin-riedl.de/
   Source of this exact version: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
   Build configuration and library versions: https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/versions.txt
-  License text: https://www.gnu.org/licenses/gpl-3.0.txt
+  License text: included as GPL-3.0.txt in this app bundle and repository (https://www.gnu.org/licenses/gpl-3.0.txt)
   On request, the developer of YTD will provide the complete corresponding source for these binaries.
 
 Deno 2.9.9 — MIT License. https://github.com/denoland/deno

@@ -1,6 +1,6 @@
 // YTD panel for DaVinci Resolve Studio (a Workflow Integration plugin).
 // The YTD app does the downloading; this panel asks it for a download through files in
-// ~/Library/Application Support/YTD/bridge, then imports the finished file into the open project:
+// YTD's own folder (bridge/, see platform.js), then imports the finished file into the open project:
 // a "YTD" bin (optionally one sub-bin per video or channel), clip metadata, chapter markers,
 // In/Out on the clip, and optionally onto the timeline.
 
@@ -8,12 +8,13 @@ const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, nativeImage } = r
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFile, execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { SUPPORT, appLanguage, ffmpegPath, launchYTD, samePath, isRoot, safeFolder } = require('./platform.js');
 const WorkflowIntegration = require('./WorkflowIntegration.node');
 const { suggestFolders } = require('./suggest.js');
+const { tcToFrames, prettyDate, srtTime, parseSrt, indexKey, legacyKey, keyFields, clipFrames, ratesFit, subtitleFiles } = require('./helpers.js');
 
 const PLUGIN_ID = 'com.eliyahillel.ytd';
-const SUPPORT = path.join(os.homedir(), 'Library/Application Support/YTD');
 const BRIDGE = path.join(SUPPORT, 'bridge');
 const SETTINGS_FILE = path.join(SUPPORT, 'davinci-panel.json');
 const INDEX_FILE = path.join(SUPPORT, 'davinci-index.json');
@@ -53,8 +54,7 @@ function hebrew() {
     return langCache.he;
 }
 function readLanguage() {
-    let lang = 'system';
-    try { lang = execFileSync('/usr/bin/defaults', ['read', 'local.ytdownloader', 'language']).toString().trim(); } catch {}
+    const lang = appLanguage();
     if (lang === 'he') return true;
     if (lang === 'en') return false;
     return (app.getPreferredSystemLanguages?.()[0] || app.getLocale() || '').startsWith('he');
@@ -104,8 +104,7 @@ async function context() {
 }
 
 function defaultFolder(project) {
-    const safe = (project || 'Project').replace(/[\/:]/g, '-');
-    return path.join(os.homedir(), 'Downloads/YTD/DaVinci', safe);
+    return path.join(os.homedir(), 'Downloads', 'YTD', 'DaVinci', safeFolder(project));
 }
 
 async function existingSub(parent, name) {
@@ -121,7 +120,7 @@ async function subFolder(mp, parent, name) {
 /// A clip already in the YTD bin tree that points at this file.
 async function findClip(folder, file) {
     for (const c of (await folder.GetClipList()) || []) {
-        if ((await c.GetClipProperty('File Path')) === file) return c;
+        if (samePath(await c.GetClipProperty('File Path'), file)) return c;
     }
     for (const f of (await folder.GetSubFolderList()) || []) {
         const c = await findClip(f, file);
@@ -129,20 +128,6 @@ async function findClip(folder, file) {
     }
     return null;
 }
-
-function tcToFrames(tc, fps) {
-    const n = Math.round(fps);
-    const p = (tc || '').split(/[:;]/).map(Number);
-    if (p.length !== 4 || p.some(isNaN)) return null;
-    let frames = ((p[0] * 3600 + p[1] * 60 + p[2]) * n) + p[3];
-    if ((tc || '').includes(';')) {       // drop-frame (29.97 / 59.94): frame numbers are skipped every minute but the tenth
-        const minutes = p[0] * 60 + p[1];
-        frames -= Math.round(n / 15) * (minutes - Math.floor(minutes / 10));
-    }
-    return frames;
-}
-
-function prettyDate(d) { return d && d.length === 8 ? `${d.slice(6)}/${d.slice(4, 6)}/${d.slice(0, 4)}` : ''; }
 
 // ---------- scene cuts: DaVinci's own detection ----------
 
@@ -153,10 +138,11 @@ let detectingOn = null;        // the timeline that was open while detection run
 async function resolveCuts(p, mp, clip, srcStart, srcEnd, say, L) {
     const orig = await p.GetCurrentTimeline();
     detectingOn = orig ? await orig.GetName() : '';
-    const tmp = await mp.CreateTimelineFromClips(`YTDavinci scenes ${Date.now().toString(36)}`,
-        [{ mediaPoolItem: clip, startFrame: srcStart, endFrame: Math.max(srcStart, srcEnd - 1) }]);
-    if (!tmp) return { error: L('DaVinci לא יצר טיימליין לזיהוי', "DaVinci couldn't make a timeline to detect in") };
+    let tmp = null;
     try {
+        tmp = await mp.CreateTimelineFromClips(`YTDavinci scenes ${Date.now().toString(36)}`,
+            [{ mediaPoolItem: clip, startFrame: srcStart, endFrame: srcEnd }]);
+        if (!tmp) return { error: L('DaVinci לא יצר טיימליין לזיהוי', "DaVinci couldn't make a timeline to detect in") };
         if (!(await tmp.DetectSceneCuts())) return { error: L('DaVinci לא התחיל לזהות', "DaVinci didn't start detecting") };
         // it returns at once and works in the background: wait for it, showing its progress
         const limit = Date.now() + Math.max(120, (srcEnd - srcStart) / 2) * 1000;
@@ -172,8 +158,8 @@ async function resolveCuts(p, mp, clip, srcStart, srcEnd, say, L) {
         for (const it of (await tmp.GetItemListInTrack('video', 1)) || []) cuts.push(await it.GetSourceStartFrame());
         return cuts.sort((x, y) => x - y).slice(1);       // the first item starts the clip, not a cut
     } finally {
-        if (orig) await p.SetCurrentTimeline(orig);
-        await mp.DeleteTimelines([tmp]);
+        if (orig && tmp) await p.SetCurrentTimeline(orig);
+        if (tmp) await mp.DeleteTimelines([tmp]);
         detectingOn = null;
     }
 }
@@ -181,11 +167,6 @@ async function resolveCuts(p, mp, clip, srcStart, srcEnd, say, L) {
 /// The alternative to DaVinci's detection: ffmpeg's scene score, set sensitive (owner: rather a few cuts too many
 /// than one too few). Same input and output as resolveCuts. Runs in the background, nothing in Resolve changes.
 const SCENE_THRESHOLD = 0.2;
-function ffmpegPath() {
-    // the standalone YTD carries its own ffmpeg; otherwise Homebrew's
-    return ['/Applications/YTD.app/Contents/Resources/bin/ffmpeg', path.join(os.homedir(), 'Applications/YTD.app/Contents/Resources/bin/ffmpeg'),
-            '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'].find((f) => fs.existsSync(f));
-}
 function ffmpegCuts(file, fps, srcStart, srcEnd, L) {
     const ff = ffmpegPath();
     if (!ff) return Promise.resolve({ error: L('ffmpeg לא נמצא', 'ffmpeg was not found') });
@@ -207,76 +188,13 @@ function ffmpegCuts(file, fps, srcStart, srcEnd, L) {
 
 // ---------- subtitles ----------
 
-function srtTime(t) {
-    const ms = Math.max(0, Math.round(t * 1000));
-    const p2 = (n) => String(n).padStart(2, '0');
-    return `${p2(Math.floor(ms / 3600000))}:${p2(Math.floor(ms / 60000) % 60)}:${p2(Math.floor(ms / 1000) % 60)},${String(ms % 1000).padStart(3, '0')}`;
-}
-function parseTime(t) {
-    const m = /(\d+):(\d+):(\d+)[,.](\d+)/.exec(t);
-    return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4].padEnd(3, '0').slice(0, 3)) / 1000 : null;
-}
-/// Reads an SRT into cues { a, b, text }. Cues are found by their timing line, not by blank lines:
-/// YouTube's automatic subtitles have lines holding only a space inside a cue.
-function readSrt(text) {
-    const cues = [];
-    const lines = text.replace(/^﻿/, '').replace(/\r/g, '').split('\n');
-    let cur = null;
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (line.includes('-->')) {
-            const [a, b] = line.split('-->').map(parseTime);
-            // the cue number on the line before belongs to this cue, not to the previous one's text
-            if (cur && cur.lines.length && /^\s*\d+\s*$/.test(cur.lines[cur.lines.length - 1])) cur.lines.pop();
-            cur = a == null || b == null ? null : { a, b, lines: [] };
-            if (cur) cues.push(cur);
-        } else if (cur) {
-            cur.lines.push(line);
-        }
-    }
-    for (const c of cues) c.lines = c.lines.map((l) => l.trim()).filter(Boolean);
-    return cues;
-}
-
-/// Subtitle cues, cleaned up. YouTube's automatic subtitles "roll": every cue shows the previous line again
-/// above a new one, with a 10ms cue in between holding only the old line. Here each line appears once,
-/// from when it first shows until the next line comes.
-function parseSrt(text) {
-    const raw = readSrt(text);
-    const out = [];
-    let shown = [];                                  // the lines on screen in the previous cue
-    for (const c of raw) {
-        let lines = c.lines;
-        // drop the lines carried over from the previous cue (the longest tail of it that starts this one)
-        for (let k = Math.min(shown.length, lines.length); k > 0; k--) {
-            if (shown.slice(-k).every((l, i) => l === lines[i])) { lines = lines.slice(k); break; }
-        }
-        shown = c.lines;
-        const prev = out[out.length - 1];
-        if (!lines.length) {                         // nothing new: the previous line just stays longer
-            if (prev && c.a - prev.b < 0.05) prev.b = Math.max(prev.b, c.b);
-            continue;
-        }
-        const body = lines.join('\n');
-        if (prev && prev.text === body && c.a - prev.b < 0.05) { prev.b = Math.max(prev.b, c.b); continue; }
-        if (prev && prev.b > c.a) prev.b = c.a;      // one line at a time, never two on top of each other
-        out.push({ a: c.a, b: c.b, text: body });
-    }
-    return out.filter((c) => c.b - c.a > 0.04);
-}
 /// The subtitle files yt-dlp wrote next to the video: <name>.<lang>.srt
 function findSubs(file) {
     const dir = path.dirname(file);
     const base = path.basename(file, path.extname(file));
-    const out = [];
     let names = [];
     try { names = fs.readdirSync(dir); } catch {}
-    for (const n of names) {
-        if (!n.startsWith(base + '.') || !n.endsWith('.srt')) continue;
-        const lang = n.slice(base.length + 1, -4);
-        if (/^[A-Za-z]{2,3}(-[A-Za-z0-9]+)*$/.test(lang)) out.push({ lang, file: path.join(dir, n) });
-    }
-    return out.sort((x, y) => (x.lang === 'he' ? -1 : y.lang === 'he' ? 1 : x.lang.localeCompare(y.lang)));
+    return subtitleFiles(base, names).map((s) => ({ lang: s.lang, file: path.join(dir, s.name) }));
 }
 function langName(code, L) {
     const names = { he: L('עברית', 'Hebrew'), iw: L('עברית', 'Hebrew'), en: 'English' };
@@ -307,7 +225,7 @@ async function itemIDs(tl, type) {
     for (let t = 1; t <= n; t++) for (const it of (await tl.GetItemListInTrack(type, t)) || []) ids.add(await it.GetUniqueId());
     return ids;
 }
-/// First track of this type, from `from` up, with nothing between a and b; adds one if all are taken.
+/// First track of this type, from `from` up, with nothing between a and b; adds track(s) if needed (or if user asked for count+1).
 /// `also`: a second type that must be free on the same track number (a video clip's own audio).
 async function freeTrack(tl, type, from, a, b, also = null) {
     const count = (await tl.GetTrackCount(type)) || 0;
@@ -318,13 +236,22 @@ async function freeTrack(tl, type, from, a, b, also = null) {
         }
         return false;
     };
-    for (let t = Math.max(1, Math.min(from, count)); t <= count; t++) {
+    const start = Math.max(1, from);
+    for (let t = start; t <= count; t++) {
         if (await busy(type, t)) continue;
         if (also && t <= alsoCount && (await busy(also, t))) continue;
         return { track: t, added: false };
     }
-    await tl.AddTrack(type);
-    return { track: count + 1, added: true };
+    let next = Math.max(count + 1, start);
+    while (also && next <= alsoCount && (await busy(also, next))) next++;
+    for (let t = count + 1; t <= next; t++) await tl.AddTrack(type);
+    return { track: next, added: true };
+}
+/// The items that are really on the timeline: when the place is taken Resolve can return an item with nothing in it.
+async function placed(items) {
+    const out = [];
+    for (const it of items || []) if (it && (await it.GetStart()) != null) out.push(it);
+    return out;
 }
 /// Puts one language's subtitles on a subtitle track under the clip (start..end on the timeline).
 async function placeSubs(mp, tl, bin, top, sub, from, to, start, end, tfps, L) {
@@ -355,9 +282,15 @@ async function placeSubs(mp, tl, bin, top, sub, from, to, start, end, tfps, L) {
         if (!busy) track = t;
     }
     if (track == null) { await tl.AddTrack('subtitle'); track = n + 1; added = true; }
-    const moved = await tl.MoveItems(fresh, { startFrame: at, trackIndex: track });
+    let moved = false;
+    try { moved = !!(tl.MoveItems && (await tl.MoveItems(fresh, { startFrame: at, trackIndex: track }))); } catch {}
+    if (!moved) {
+        // Don't leave stranded subtitles appended at the end of the timeline if MoveItems failed or is unsupported
+        try { if (tl.DeleteClips) await tl.DeleteClips(fresh, false); } catch {}
+        return false;
+    }
     if (added) await tl.SetTrackName('subtitle', track, langName(sub.lang, L));
-    return !!moved;
+    return true;
 }
 
 /// Brings a finished download into the project. Returns a short note for the panel.
@@ -399,18 +332,20 @@ async function importIntoProject(st, req, say = () => {}) {
 
     // a part: In/Out on the part itself, the handles stay outside it
     const fps = parseFloat(await clip.GetClipProperty('FPS')) || 25;
+    const totalFrames = clipFrames(await clip.GetClipProperty('Frames'), await clip.GetClipProperty('Duration'), fps);
     let inF = null, outF = null;
     if (req.start != null && st.rangeStart != null) {
         inF = Math.max(0, Math.round((req.start - st.rangeStart) * fps));
         if (req.end != null) outF = Math.max(inF + 1, Math.round((req.end - st.rangeStart) * fps));
-        await clip.SetMarkInOut(inF, outF != null ? outF : inF + 1);
+        const markOut = outF != null ? Math.max(inF, outF - 1) : (totalFrames > 0 ? Math.max(inF, totalFrames - 1) : null);
+        if (markOut != null) await clip.SetMarkInOut(inF, markOut);
     }
 
     // what happened, as short facts (the panel shows each with an icon) and warnings
     const facts = [], warns = [];
     const fact = (i, t, tip) => facts.push({ i, t, tip });
     let placedItems = [];
-    const srcEnd = outF != null ? outF : (parseInt(await clip.GetClipProperty('Frames')) || 0);
+    const srcEnd = outF != null ? outF : totalFrames;
     const srcStart = inF || 0;
     const tl = await p.GetCurrentTimeline();
     const tfps = tl ? (parseFloat(await tl.GetSetting('timelineFrameRate')) || fps) : fps;
@@ -440,13 +375,13 @@ async function importIntoProject(st, req, say = () => {}) {
         if (!tl) {
             warns.push(L('אין טיימליין פתוח — נשאר ב-Media Pool', 'No open timeline — kept in the Media Pool'));
         } else {
-            // one clip, or one per shot when cutting
+            // one clip, or one per shot when cutting (Resolve's endFrame is exclusive)
             const bounds = req.scenes === 'cut' ? [srcStart, ...cutFrames, srcEnd] : [srcStart, srcEnd];
             const parts = [];
             for (let i = 0; i + 1 < bounds.length; i++) {
                 const info = { mediaPoolItem: clip, startFrame: bounds[i], endFrame: bounds[i + 1] };
-                if (bounds.length === 2 && inF == null) delete info.startFrame;
-                if (bounds.length === 2 && outF == null) delete info.endFrame;
+                // the whole clip needs neither; one without the other is ignored by Resolve, which then places all of it
+                if (bounds.length === 2 && (srcEnd <= srcStart || (inF == null && outF == null))) { delete info.startFrame; delete info.endFrame; }
                 parts.push(info);
             }
             let track = null;
@@ -459,14 +394,14 @@ async function importIntoProject(st, req, say = () => {}) {
                     track = (await freeTrack(tl, type, req.track || 1, rec, rec + len, type === 'video' ? 'audio' : null)).track;
                     let at = rec;
                     for (const info of parts) {      // one by one, each right after the previous (no rounding gaps)
-                        const items = await mp.AppendToTimeline([Object.assign(info, { recordFrame: at, trackIndex: track })]);
-                        if (!items || !items.length) break;
+                        const items = await placed(await mp.AppendToTimeline([Object.assign(info, { recordFrame: at, trackIndex: track })]));
+                        if (!items.length) break;
                         placedItems.push(items[0]);
                         at = await items[0].GetEnd();
                     }
                 }
             } else {
-                placedItems = (await mp.AppendToTimeline(parts)) || [];
+                placedItems = await placed(await mp.AppendToTimeline(parts));
             }
             if (!placedItems.length) warns.push(L('DaVinci לא הכניס לטיימליין', "DaVinci didn't add it to the timeline"));
             else if (req.place === 'playhead') fact('playhead', (st.kind === 'audio' ? 'A' : 'V') + (track || 1), L('בנקודת הסמן', 'At the playhead'));
@@ -489,9 +424,7 @@ async function importIntoProject(st, req, say = () => {}) {
 
     // frame rate: a clip whose rate doesn't fit the timeline's stutters unless Resolve blends the frames
     if (videoItems.length && st.kind !== 'audio' && fps && tfps) {     // only matters on the timeline
-        const r = fps / tfps;
-        const fits = Math.abs(fps - tfps) < 0.01 || (r > 1.9 && Math.abs(r - Math.round(r)) < 0.01);
-        if (!fits) {
+        if (!ratesFit(fps, tfps)) {
             const show = (n) => String(Math.round(n * 1000) / 1000);
             let smoothed = false;
             if (RETIME[req.retime]) for (const it of videoItems) smoothed = (await it.SetProperty('RetimeProcess', RETIME[req.retime])) || smoothed;
@@ -532,10 +465,6 @@ async function importIntoProject(st, req, say = () => {}) {
 
 // ---------- the bridge to the YTD app ----------
 
-function launchYTD() {
-    return new Promise((res) => execFile('/usr/bin/open', ['-g', '-b', 'local.ytdownloader'], (err) => res(!err)));
-}
-
 function sendToYTD(obj) {
     const dir = path.join(BRIDGE, 'jobs');
     fs.mkdirSync(dir, { recursive: true });
@@ -545,24 +474,11 @@ function sendToYTD(obj) {
 }
 
 function readStatus(id) { return readJSON(path.join(BRIDGE, 'status', `${id}.json`), null); }
-
-/// What identifies a download for reuse. Only what changes the file counts: an audio download doesn't
-/// depend on the video quality, and scene cuts are worked out each time.
-function indexKey(r) {
-    const audio = r.kind === 'audio';
-    return [r.url, r.kind, audio ? '' : r.maxHeight, audio ? '' : r.codec, audio ? r.audioFormat : '', r.start ?? '', r.end ?? ''].join('|')
-        + (r.subs && r.subs !== 'off' ? '|subs:' + r.subs : '');
-}
-/// Keys written before the one above (every field, whatever the kind).
-function legacyKey(r) {
-    return [r.url, r.kind, r.maxHeight, r.codec, r.audioFormat, r.start ?? '', r.end ?? ''].join('|')
-        + (r.subs && r.subs !== 'off' ? '|subs:' + r.subs : '');
-}
-function keyFields(r) {
-    return { url: r.url, kind: r.kind, maxHeight: r.maxHeight, codec: r.codec, audioFormat: r.audioFormat,
-             start: r.start, end: r.end, subs: r.subs && r.subs !== 'off' ? r.subs : undefined };
-}
 function newID() { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`; }
+function pidAlive(pid) {
+    if (!pid || typeof pid !== 'number') return true;
+    try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
+}
 
 /// Downloads YTD is still working on, kept on disk: reopening the panel picks them up again.
 function savePending() {
@@ -575,7 +491,7 @@ function loadPending() {
     for (const [id, a] of Object.entries(readJSON(PENDING_FILE, {}))) {
         if (!a || !a.req || Date.now() - (a.started || 0) > 12 * 3600 * 1000) continue;
         active.set(id, Object.assign(a, { since: Date.now(), imported: false, restored: true }));
-        list.push({ id, url: a.req.url });
+        list.push({ id, url: a.req.url, kind: a.req.kind, req: a.req });
     }
     // status files nobody is waiting for (the panel was closed long ago)
     try {
@@ -606,7 +522,7 @@ async function download(_e, req) {
         active.set(id, Object.assign(entry, { cached: prev }));
         return { ok: true, id };
     }
-    if (!(await launchYTD())) return { ok: false, error: L('YTD לא מותקן במחשב', "YTD isn't installed on this Mac") };
+    if (!(await launchYTD())) return { ok: false, error: L('YTD לא מותקן במחשב', "YTD isn't installed on this computer") };
     try {
         sendToYTD({ id, url: req.url, kind: req.kind, maxHeight: req.maxHeight, codec: req.codec,
                     audioFormat: req.audioFormat, outDir: ctx.folder,
@@ -623,7 +539,7 @@ async function download(_e, req) {
 function send(job) { if (win && !win.isDestroyed()) win.webContents.send('ytd:job', job); }
 function dropStatus(id) { try { fs.unlinkSync(path.join(BRIDGE, 'status', `${id}.json`)); } catch {} }
 
-/// The file is on disk: it goes into the recent list whatever happens next.
+/// The file is on disk: it goes into the recent list whatever happens next (capped at 200 entries).
 function remember(a, st) {
     if (!st.file) return;
     const index = readJSON(INDEX_FILE, {});
@@ -633,7 +549,14 @@ function remember(a, st) {
         uploader: st.uploader, uploadDate: st.uploadDate, videoID: st.videoID, chapters: st.chapters,
         rangeStart: st.rangeStart, rangeEnd: st.rangeEnd, duration: st.duration, kind: st.kind, thumbnail: st.thumbnail,
         at: Date.now(), req: keyFields(a.keyReq || a.req) });
-    try { writeJSON(INDEX_FILE, index); } catch {}
+    const entries = Object.entries(index);
+    if (entries.length > 200) {
+        entries.sort((x, y) => (y[1].at || 0) - (x[1].at || 0));
+        const trimmed = Object.fromEntries(entries.slice(0, 200));
+        try { writeJSON(INDEX_FILE, trimmed); } catch {}
+    } else {
+        try { writeJSON(INDEX_FILE, index); } catch {}
+    }
     if (win && !win.isDestroyed()) win.webContents.send('ytd:recentChanged');
 }
 
@@ -684,6 +607,14 @@ function poll() {
             importChain = importChain.then(() => finish(id, a, st)).catch(() => {});
             continue;
         }
+        // If YTD crashed or was killed mid-download, its status file stays "running" with a dead PID: detect immediately
+        if (['fetching', 'queued', 'running', 'processing'].includes(st.state) && st.pid && !pidAlive(st.pid)) {
+            send(Object.assign({}, st, { state: 'failed', detail: L('ההורדה הופסקה כש-YTD נסגר', 'The download stopped when YTD was closed') }));
+            dropStatus(id);
+            active.delete(id);
+            savePending();
+            continue;
+        }
         send(st);
         if (st.state === 'failed' || st.state === 'cancelled') {
             dropStatus(id);
@@ -714,7 +645,7 @@ async function poolFiles(folder, out, depth = 0) {
 
 /// The nearest folder on the way up that exists can be written to (the YTD folder itself is created later).
 function canCreate(dir) {
-    for (let d = dir; d !== '/'; d = path.dirname(d)) {
+    for (let d = dir; !isRoot(d); d = path.dirname(d)) {
         if (fs.existsSync(d)) { try { fs.accessSync(d, fs.constants.W_OK); return true; } catch { return false; } }
     }
     return false;
@@ -728,7 +659,7 @@ async function suggestions() {
     const mp = await p.GetMediaPool();
     const files = (await poolFiles(await mp.GetRootFolder(), []))
         .filter((f) => fs.existsSync(path.dirname(f.path)));       // a drive that isn't connected is no place to save
-    const list = suggestFolders(files, { home: os.homedir(), exclude: [path.join(os.homedir(), 'Downloads/YTD')] })
+    const list = suggestFolders(files, { home: os.homedir(), exclude: [path.join(os.homedir(), 'Downloads', 'YTD')] })
         .filter((s) => canCreate(s.folder));
     suggestCache = { project: name, at: Date.now(), list };
     return list;
@@ -748,12 +679,7 @@ function recent() {
     const all = [];
     for (const [key, e] of Object.entries(index)) {
         if (!e.file || !fs.existsSync(e.file)) continue;
-        let req = e.req;
-        if (!req) {      // older entries: project|url|kind|height|codec|audio|start|end
-            const k = key.split('|');
-            const num = (v) => (v === '' || v == null ? undefined : Number(v));
-            req = { url: k[1], kind: k[2], maxHeight: num(k[3]), codec: k[4], audioFormat: k[5], start: num(k[6]), end: num(k[7]) };
-        }
+        const req = parseEntryReq(key, e);
         let at = e.at;
         if (!at) { try { at = fs.statSync(e.file).mtimeMs; } catch { at = 0; } }
         all.push({ key, req, title: e.title || path.basename(e.file), file: e.file, uploader: e.uploader || '', thumbnail: e.thumbnail,
@@ -769,6 +695,13 @@ function recent() {
     }).slice(0, 40);
 }
 
+function parseEntryReq(key, e) {
+    if (e.req) return e.req;
+    const k = key.split('|');
+    const num = (v) => (v === '' || v == null ? undefined : Number(v));
+    return { url: k[1], kind: k[2], maxHeight: num(k[3]), codec: k[4], audioFormat: k[5], start: num(k[6]), end: num(k[7]) };
+}
+
 /// Brings a recent download into the open project again, with the panel's current choices.
 async function again(_e, key, choices) {
     const he = hebrew();
@@ -777,17 +710,17 @@ async function again(_e, key, choices) {
     if (!ctx.ok) return { ok: false, error: L('אין פרויקט פתוח ב-DaVinci', 'No project is open in DaVinci') };
     const e = readJSON(INDEX_FILE, {})[key];
     if (!e || !e.file || !fs.existsSync(e.file)) return { ok: false, error: L('הקובץ כבר לא קיים', 'The file is no longer there') };
-    const r = recent().find((x) => x.key === key);
-    if (!r) return { ok: false, error: L('הקובץ כבר לא קיים', 'The file is no longer there') };
+    const origReq = parseEntryReq(key, e);
+    const kind = e.kind || origReq.kind;
     const id = newID();
     // what was downloaded keeps its own identity (so the list entry moves to the top);
     // where and how it goes into the project follows the panel's current choices
-    const req = Object.assign({}, choices, r.req, { kind: r.kind, id, subs: choices && choices.subs });
-    active.set(id, { req, keyReq: keyFields(r.req), project: ctx.project, since: Date.now(), imported: false, cached: e });
+    const req = Object.assign({}, choices, origReq, { kind, id, subs: choices && choices.subs });
+    active.set(id, { req, keyReq: keyFields(origReq), project: ctx.project, since: Date.now(), imported: false, cached: e });
     return { ok: true, id, title: e.title };
 }
 
-/// A picture of the file (the embedded cover, or a frame), from macOS's Quick Look. Cached; null for none.
+/// A picture of the file (the embedded cover, or a frame), from the system's own thumbnails. Cached (up to 80); null for none.
 const thumbCache = new Map();
 async function fileThumb(file) {
     if (!file || !fs.existsSync(file)) return null;
@@ -797,6 +730,7 @@ async function fileThumb(file) {
         const img = await nativeImage.createThumbnailFromPath(file, { width: 192, height: 108 });
         if (img && !img.isEmpty()) url = img.toDataURL();
     } catch {}
+    if (thumbCache.size >= 80) thumbCache.delete(thumbCache.keys().next().value);
     thumbCache.set(file, url);
     return url;
 }
@@ -812,8 +746,8 @@ function dragIcon() {
 
 function looksLikeLink(t) { return /^https?:\/\/\S+$/i.test((t || '').trim()); }
 /// A link on the clipboard that the panel hasn't offered yet.
-function freshLink() {
-    const t = clipboard.readText().trim();
+async function freshLink() {
+    const t = (await clipboard.readText()).trim();             // newer versions of Electron answer later, older ones at once
     if (!looksLikeLink(t) || t === lastClipboard) return null;
     lastClipboard = t;
     return t;
@@ -822,24 +756,24 @@ function freshLink() {
 function createWindow() {
     win = new BrowserWindow({
         width: 440, height: 680, minWidth: 380, minHeight: 480,
-        title: 'YTDavinci', backgroundColor: '#1c1c1e', useContentSize: true,
+        title: 'YTDavinci', icon: path.join(__dirname, 'icon.png'), backgroundColor: '#1c1c1e', useContentSize: true,
         // keep the list and progress live while DaVinci's window covers the panel
         webPreferences: { preload: path.join(__dirname, 'preload.js'), backgroundThrottling: false },
     });
     win.setMenu(null);
     win.on('close', () => app.quit());
     // a link copied elsewhere fills in when you come back to the panel
-    win.on('focus', () => { const t = freshLink(); if (t) win.webContents.send('ytd:clipboard', t); });
+    win.on('focus', async () => { const t = await freshLink(); if (t && !win.isDestroyed()) win.webContents.send('ytd:clipboard', t); });
     win.loadFile('index.html');
 }
 
 app.whenReady().then(() => {
-    // the panel runs as its own app (Electron): give it the YTDavinci icon in the Dock and the app switcher
-    const icon = path.join(__dirname, 'icon.png');
-    if (fs.existsSync(icon) && app.dock) app.dock.setIcon(nativeImage.createFromPath(icon));
+    // the panel runs as its own app (Electron): the YTDavinci icon in the Dock, or a taskbar button of its own
+    if (app.dock) app.dock.setIcon(nativeImage.createFromPath(path.join(__dirname, 'icon.png')));
+    else app.setAppUserModelId?.('com.eliyahillel.ytd.panel');
     restoredRows = loadPending();
     // the page asks for these once it is ready (the window's first focus comes before that)
-    ipcMain.handle('ytd:init', () => ({ hebrew: hebrew(), settings: settings(), pending: restoredRows, link: freshLink() }));
+    ipcMain.handle('ytd:init', async () => ({ hebrew: hebrew(), settings: settings(), pending: restoredRows, link: await freshLink().catch(() => null) }));
     ipcMain.handle('ytd:context', () => context().catch(() => ({ ok: false })));
     ipcMain.handle('ytd:download', download);
     ipcMain.handle('ytd:cancel', (_e, id) => {
@@ -867,7 +801,17 @@ app.whenReady().then(() => {
     });
     ipcMain.handle('ytd:again', again);
     ipcMain.on('ytd:drag', (e, file) => { if (file && fs.existsSync(file)) e.sender.startDrag({ file, icon: dragIcon() }); });
-    ipcMain.handle('ytd:reveal', (_e, p) => { if (p) shell.showItemInFolder(p); return true; });
+    ipcMain.handle('ytd:reveal', (_e, p) => {
+        if (!p) return true;
+        // A project's YTD folder isn't created until the first download; walk up to the nearest existing folder
+        let target = p;
+        while (target && !isRoot(target) && !fs.existsSync(target)) target = path.dirname(target);
+        if (target && fs.existsSync(target)) {
+            if (fs.statSync(target).isDirectory() && target !== p) shell.openPath(target);
+            else shell.showItemInFolder(target);
+        }
+        return true;
+    });
     createWindow();
     setInterval(() => { try { poll(); } catch {} }, 500);
 });
