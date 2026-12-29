@@ -348,7 +348,6 @@ struct KindToggle: View {
         HStack(spacing: 2) {
             segment(.video, L("וידאו", "Video"), "film")
             segment(.audio, L("אודיו", "Audio"), "music.note")
-            segment(.subs, L("טקסט", "Text"), "captions.bubble")
         }
         .padding(3)
         .background(RoundedRectangle(cornerRadius: UI.control, style: .continuous).fill(Color.primary.opacity(0.07)))
@@ -427,6 +426,8 @@ struct InputSection: View {
             .overlay(RoundedRectangle(cornerRadius: UI.field, style: .continuous)
                 .strokeBorder(focused ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: focused ? 2 : 1))
 
+            if m.autoPasteQuestion { AutoPasteQuestion() }
+
             if m.several {
                 HStack(spacing: 12) {
                     Image(systemName: "list.number").font(.title3).foregroundStyle(Color.accentColor)
@@ -448,14 +449,7 @@ struct InputSection: View {
 
                 if m.useRanges && !m.downloadsPlaylist && !m.several && m.info?.isLive != true { RangeEditor() }
 
-                if m.noText {
-                    Label(m.info?.isLive == true ? L("לשידור חי אין עדיין כתוביות.", "A live stream doesn't have subtitles yet.") : L("אין כתוביות לסרטון הזה", "This video has no subtitles"),
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                }
-
-                if m.info?.isLive == true, m.kind != .subs {
+                if m.info?.isLive == true {
                     Label(L("זה שידור חי. ההקלטה מתחילה מעכשיו ונמשכת עד שתעצור אותה, והקובץ נשמר כשעוצרים.",
                             "This is a live stream. Recording starts now and runs until you stop it; the file is saved when you stop."),
                           systemImage: "dot.radiowaves.left.and.right")
@@ -569,6 +563,26 @@ struct PreviewRow: View {
     }
 }
 
+/// The link was pasted by hand although YTD had already filled it in. Stays until it is answered; Enter still downloads.
+struct AutoPasteQuestion: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "doc.on.clipboard").font(.title3).foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("לבטל את ההדבקה האוטומטית?", "Turn off automatic pasting?")).font(.headline)
+                Text(L("הדבקת קישור ש-YTD כבר הכניס לבד. אפשר לשנות את זה גם בהגדרות.", "You pasted a link that YTD had already filled in. You can also change this in Settings."))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button(L("כן, לבטל", "Turn off")) { m.answerAutoPaste(keep: false) }.controlSize(.large)
+            Button(L("לא, להשאיר", "Keep")) { m.answerAutoPaste(keep: true) }.controlSize(.large)
+        }
+        .card()
+    }
+}
+
 /// Shown when this video was already downloaded before (from the saved history).
 struct AlreadyDownloaded: View {
     @ObservedObject var job: Job
@@ -639,15 +653,12 @@ struct ControlsRow: View {
             // Extras: one click each, state always visible
             HStack(spacing: 8) {
                 Text(L("להוריד גם:", "Also get:")).foregroundStyle(.secondary)
-                Group {
-                    Toggle(isOn: extra($m.wantSubs)) { Label(L("כתוביות", "Subtitles"), systemImage: "captions.bubble") }
-                        .help(L("כתוביות בעברית ובאנגלית (קובצי SRT)", "Hebrew and English subtitles (SRT files)"))
-                    Toggle(isOn: extra($m.wantThumb)) { Label(L("תמונה", "Thumbnail"), systemImage: "photo") }
-                        .help(L("התמונה הממוזערת של הסרטון (JPG)", "The video's thumbnail (JPG)"))
-                    Toggle(isOn: extra($m.wantInfo)) { Label(L("תיאור", "Description"), systemImage: "doc.text") }
-                        .help(L("קובץ טקסט עם התיאור, הערוץ, התאריך ומספר הצפיות", "A text file with the description, channel, date and view count"))
-                }
-                .disabled(m.kind == .subs)
+                Toggle(isOn: $m.wantSubs) { Label(L("כתוביות", "Subtitles"), systemImage: "captions.bubble") }
+                    .help(L("כתוביות בעברית ובאנגלית (קובצי SRT)", "Hebrew and English subtitles (SRT files)"))
+                Toggle(isOn: $m.wantThumb) { Label(L("תמונה", "Thumbnail"), systemImage: "photo") }
+                    .help(L("התמונה הממוזערת של הסרטון (JPG)", "The video's thumbnail (JPG)"))
+                Toggle(isOn: $m.wantInfo) { Label(L("תיאור", "Description"), systemImage: "doc.text") }
+                    .help(L("קובץ טקסט עם התיאור, הערוץ, התאריך ומספר הצפיות", "A text file with the description, channel, date and view count"))
                 Spacer(minLength: 0)
                 Toggle(isOn: $m.useRanges) { Label(L("רק קטע", "Clip only"), systemImage: "scissors") }
                     .help(L("הורד רק קטע מהסרטון", "Download only part of the video"))
@@ -663,29 +674,18 @@ struct ControlsRow: View {
         }
         .controlSize(.large)
     }
-
-    /// What comes along with a video; nothing does when only the text is wanted.
-    private func extra(_ b: Binding<Bool>) -> Binding<Bool> { Binding(get: { b.wrappedValue && m.kind != .subs }, set: { b.wrappedValue = $0 }) }
 }
 
-/// The language to hear the video in, when it was dubbed: only an icon until another one is chosen. For text alone: which
-/// subtitles to take.
+/// The language to hear the video in, when it was dubbed: only an icon until another one is chosen.
 struct LanguagePill: View {
     @EnvironmentObject var m: AppModel
 
     var body: some View {
-        if let i = m.info, !m.downloadsPlaylist {
-            if m.kind == .subs, let list = i.subChoices, list.count > 1 {
-                let now = m.subLang ?? list[0].code
-                pill(name(list.first { $0.code == now } ?? list[0]), Binding(get: { now }, set: { m.subLang = $0 }), list.map { ($0.code, name($0)) }, L("שפת הכתוביות", "Subtitle language"))
-            } else if m.kind != .subs, i.audioLangs.count > 1 {
-                pill(m.audioLang.map(languageName), Binding(get: { m.audioLang ?? i.audioLangs[0] }, set: { m.audioLang = $0 == i.audioLangs[0] ? nil : $0 }),
-                     i.audioLangs.enumerated().map { ($0.element, languageName($0.element) + ($0.offset == 0 ? L(" (מקורי)", " (original)") : "")) }, L("שפת הדיבור", "Spoken language"))
-            }
+        if let i = m.info, !m.downloadsPlaylist, i.audioLangs.count > 1 {
+            pill(m.audioLang.map(languageName), Binding(get: { m.audioLang ?? i.audioLangs[0] }, set: { m.audioLang = $0 == i.audioLangs[0] ? nil : $0 }),
+                 i.audioLangs.enumerated().map { ($0.element, languageName($0.element) + ($0.offset == 0 ? L(" (מקורי)", " (original)") : "")) }, L("שפת הדיבור", "Spoken language"))
         }
     }
-
-    private func name(_ c: SubtitleChoice) -> String { languageName(c.code) + (c.auto ? L(" (אוטומטי)", " (automatic)") : "") }
 
     private func pill(_ text: String?, _ choice: Binding<String>, _ options: [(String, String)], _ help: String) -> some View {
         HStack(spacing: 5) {
@@ -786,7 +786,7 @@ struct SplitPills: View, Animatable {
                 .offset(x: place(0, wA))
                 .opacity(Double(min(max((c - 0.6) / 0.3, 0), 1)))
                 .allowsHitTesting(s > 0.5)
-            pill(2, singleMenu, width: wA)
+            pill(2, audioMenu, width: wA)
                 .offset(x: place(0, wA))
                 .opacity(Double(min(max((0.3 - c) / 0.25, 0), 1)))
                 .allowsHitTesting(s <= 0.5)
@@ -842,19 +842,6 @@ struct SplitPills: View, Animatable {
         } label: { label(m.codecLabel(m.codec)) }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .help(L("H.264 נפתח בכל תוכנה. VP9 ו-AV1 מגיעים עד 4K בלי המרה, אבל לא כל תוכנה פותחת אותם (QuickTime לא מנגן VP9).", "H.264 opens in every app. VP9 and AV1 go up to 4K without conversion, but not every app can open them (QuickTime can't play VP9)."))
-    }
-
-    @ViewBuilder private var singleMenu: some View { if m.singleKind == .subs { textMenu } else { audioMenu } }
-
-    private var textMenu: some View {
-        Menu {
-            Picker("", selection: $m.textFormat) {
-                ForEach(TextFormat.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.inline).labelsHidden()
-        } label: { label(m.textFormat.title) }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden)
-        .help(L("כתוביות עם זמנים, או תמלול נקי לקריאה", "Subtitles with times, or a clean transcript to read"))
     }
 
     private var audioMenu: some View {
@@ -957,6 +944,7 @@ struct RangeEditor: View {
 }
 
 struct EmptyState: View {
+    @EnvironmentObject var m: AppModel
     var body: some View {
         VStack(spacing: 24) {
             ZStack {
@@ -978,10 +966,12 @@ struct EmptyState: View {
                     title: L("שידורים חיים", "Live streams"),
                     text: L("מקליט מהרגע שלוחצים עד שעוצרים, והקובץ נשמר כשעוצרים.",
                             "Records from when you press Download until you stop, then saves the file."))
-                Tip(symbol: "doc.on.clipboard",
-                    title: L("בלי להדביק", "No pasting needed"),
-                    text: L("העתקת קישור? הוא נכנס לבד כשחוזרים לאפליקציה.",
-                            "Copied a link? It fills in by itself when you come back to the app."))
+                if m.autoPaste {
+                    Tip(symbol: "doc.on.clipboard",
+                        title: L("בלי להדביק", "No pasting needed"),
+                        text: L("העתקת קישור? הוא נכנס לבד כשחוזרים לאפליקציה.",
+                                "Copied a link? It fills in by itself when you come back to the app."))
+                }
                 Tip(symbol: "film",
                     title: L("קובץ מהמחשב", "A file on this computer"),
                     text: L("גרור סרטון לחלון כדי להמיר אותו, להקטין אותו לשליחה או להוציא ממנו MP3.",
@@ -1103,7 +1093,7 @@ struct JobRow: View {
                     AsyncImage(url: t) { $0.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color.clear }
                 }
                 if job.opts.kind != .video || job.info.thumbnail == nil {
-                    let icon = job.opts.kind == .audio ? "music.note" : job.opts.kind == .subs ? "captions.bubble" : "film"
+                    let icon = job.opts.kind == .audio ? "music.note" : "film"
                     if job.info.thumbnail == nil { Image(systemName: icon).font(.title2).foregroundStyle(.secondary) }
                     else { Image(systemName: icon).font(.title2).foregroundStyle(.white).shadow(radius: 3) }
                 }

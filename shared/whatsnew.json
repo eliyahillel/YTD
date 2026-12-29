@@ -25,12 +25,13 @@
     "paperplane": "send",
     "keyboard": "keyboard",
     "flask": "flask-conical",
-    "magnifyingglass": "search"
+    "magnifyingglass": "search",
+    "doc.on.clipboard": "clipboard"
   },
   "versions": [
     {
-      "version": "1.3.0",
-      "date": "2026-12-28",
+      "version": "1.3.1",
+      "date": "2026-12-30",
       "items": [
         {
           "only": "windows",
@@ -38,6 +39,23 @@
           "he": "YTD ל-Windows: כל מה שיש בגרסת המק, כולל הפאנל ל-DaVinci Resolve Studio",
           "en": "YTD for Windows: everything the Mac version does, including the DaVinci Resolve Studio panel"
         },
+        {
+          "icon": "doc.on.clipboard",
+          "he": "קישור שהודבק פעמיים נחשב פעם אחת, ואפשר לבטל בהגדרות את ההדבקה האוטומטית",
+          "en": "A link pasted twice counts once, and automatic pasting can be turned off in Settings"
+        },
+        {
+          "only": "mac",
+          "icon": "film",
+          "he": "הבורר הראשי חזר לווידאו ואודיו בלבד (כתוביות זמינות עדיין תחת \"להוריד גם\")",
+          "en": "The main switch is back to Video and Audio only (subtitles are still available under \"Also get\")"
+        }
+      ]
+    },
+    {
+      "version": "1.3.0",
+      "date": "2026-12-28",
+      "items": [
         {
           "icon": "text.append",
           "he": "כמה קישורים בהדבקה אחת יורדים אחד אחרי השני",
@@ -49,6 +67,7 @@
           "en": "Choose which videos of a playlist to download"
         },
         {
+          "only": "mac",
           "icon": "doc.text",
           "he": "הורדת הטקסט בלבד: כתוביות, או תמלול נקי לקריאה",
           "en": "Get only the text: subtitles, or a clean transcript to read"

@@ -2,6 +2,22 @@
   "about": "Written by sync.mjs from shared/whatsnew.json. Edit that one.",
   "versions": [
     {
+      "version": "1.3.1",
+      "date": "2026-12-30",
+      "items": [
+        {
+          "icon": "doc.on.clipboard",
+          "he": "קישור שהודבק פעמיים נחשב פעם אחת, ואפשר לבטל בהגדרות את ההדבקה האוטומטית",
+          "en": "A link pasted twice counts once, and automatic pasting can be turned off in Settings"
+        },
+        {
+          "icon": "film",
+          "he": "הבורר הראשי חזר לווידאו ואודיו בלבד (כתוביות זמינות עדיין תחת \"להוריד גם\")",
+          "en": "The main switch is back to Video and Audio only (subtitles are still available under \"Also get\")"
+        }
+      ]
+    },
+    {
       "version": "1.3.0",
       "date": "2026-12-28",
       "items": [

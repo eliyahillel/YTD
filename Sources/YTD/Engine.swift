@@ -9,8 +9,8 @@ extension AppModel {
     private func cookiesActive(_ job: Job) -> Bool { !cookiesBrowser.isEmpty && !job.fix.noCookies }
 
     func buildArgs(_ job: Job, attempt: Int, cookies: [String] = []) -> [String] {
-        var dir = (job.workDir ?? job.outDir ?? outputDir).replacingOccurrences(of: "%", with: "%%")
-        if job.workDir == nil, let f = job.folder { dir += "/" + f.replacingOccurrences(of: "%", with: "%%") }
+        var dir = (job.outDir ?? outputDir).replacingOccurrences(of: "%", with: "%%")
+        if let f = job.folder { dir += "/" + f.replacingOccurrences(of: "%", with: "%%") }
         let num = job.index.map { String(format: "%0\(max(2, job.indexWidth))d - ", $0) } ?? ""
         // byte limits keep the whole name under the 255-byte file-name cap, also with Hebrew titles
         let title = "%(title).\(job.fix.shortName ? 60 : 120)B"
@@ -25,7 +25,7 @@ extension AppModel {
                  "--print", "after_move:FINAL|%(filepath)s"]
         if let ff = Tools.find("ffmpeg") { a += ["--ffmpeg-location", ff] }
         // where relative names land (a parameter's own "-o", files per chapter…)
-        a += ["-P", job.workDir ?? (job.outDir ?? outputDir) + (job.folder.map { "/" + $0 } ?? "")]
+        a += ["-P", (job.outDir ?? outputDir) + (job.folder.map { "/" + $0 } ?? "")]
         a += cookies
         let hasCookies = !cookies.isEmpty
         // Separate recovery client routes depending on whether cookies are passed (web_embedded/android_vr ignore cookies)
@@ -43,7 +43,7 @@ extension AppModel {
         var o = job.opts
         if job.fix.noEmbed { o.embed = false }
         a += o.args(softwareEncode: job.fix.softwareEncode, isLive: job.info.isLive, mpegts: job.info.recordsInMpegts(job.opts))
-        if let r = job.range, !job.info.isLive, job.opts.kind != .subs {
+        if let r = job.range, !job.info.isLive {
             let end = r.1.map { String(format: "%.3f", $0) } ?? "inf"
             // An exact cut re-encodes the clip
             a += ["--download-sections", "*" + String(format: "%.3f", r.0) + "-" + end, "--force-keyframes-at-cuts"]
@@ -59,8 +59,6 @@ extension AppModel {
         var tagArgs: [String] = []
         if job.opts.overridesFormat {
             tag = " [%(height&{}p |)s%(format_id)s]"         // the streams the user picked, e.g. "[1080p 137+140]"
-        } else if job.opts.kind == .subs {
-            tag = ""
         } else if job.opts.kind == .audio {
             tag = " [\(job.opts.audioFormat.rawValue.uppercased())]"
         } else {
@@ -152,7 +150,7 @@ extension AppModel {
             job.basePath = String(line.dropFirst(5))
             // A file with this exact name is already there. yt-dlp would skip it or overwrite it without asking,
             // depending on the case; stop here and decide ourselves, before anything is touched.
-            if job.opts.kind != .subs, !job.fix.forceOverwrite, job.qualityAbort == nil, job.existingFile == nil,
+            if !job.fix.forceOverwrite, job.qualityAbort == nil, job.existingFile == nil,
                let target = finalPath(job), FileManager.default.fileExists(atPath: target), !isOwnFile(job, target) {
                 job.existingFile = target
                 job.process?.interrupt()
@@ -535,7 +533,6 @@ extension AppModel {
     func run(_ job: Job) async {
         if job.source != nil { await runFile(job); return }
         await download(job)
-        if let d = job.workDir { try? FileManager.default.removeItem(atPath: d); job.workDir = nil }
     }
 
     private func download(_ job: Job) async {
@@ -557,18 +554,11 @@ extension AppModel {
         if let problem = preflight(job) { fail(job, problem); return }
 
         // Playlist entries don't know their formats; look them up when the choice depends on it
-        let text = job.opts.kind == .subs
-        if text {
-            let d = NSTemporaryDirectory() + "ytd-text-" + UUID().uuidString
-            try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
-            job.workDir = d
-        }
-        if (text && job.opts.subLangs == nil) || (job.info.formatsUnknown && job.opts.kind == .video && job.opts.codec == .h264
-           && (job.opts.maxHeight == 0 || job.opts.maxHeight > 1080)) {
+        if job.info.formatsUnknown && job.opts.kind == .video && job.opts.codec == .h264
+           && (job.opts.maxHeight == 0 || job.opts.maxHeight > 1080) {
             job.detail = L("בודק אילו איכויות זמינות…", "Checking available qualities…")
             await loadFormats(job)
         }
-        if text, job.opts.subLangs?.isEmpty == true { fail(job, L("אין כתוביות לסרטון הזה", "This video has no subtitles")); return }
 
         if let from = firstSection(job.opts.extra ?? []), let length = job.info.duration, from >= length {
             fail(job, L("הקטע שבפרמטרים של \"מתקדם\" מתחיל ב-\(formatTime(from)), אבל הסרטון נגמר ב-\(formatTime(length))", "The part in the Advanced parameters starts at \(formatTime(from)), but the video ends at \(formatTime(length))"))
@@ -708,14 +698,9 @@ extension AppModel {
             let failure: Failure? = job.stalled ? .network : (r.status == 0 ? nil : classify(err, lastPP: job.lastPP))
             let existed = false      // an existing file was already dealt with above, before anything was downloaded
 
-            if text, failure == nil {
-                if let problem = takeText(job) { fail(job, problem) }
-                else { await finish(job, note: job.alreadyExisted ? L("הקובץ כבר היה קיים", "File already existed") : nil) }
-                return
-            }
             // Judge by the file, not only by the exit code: yt-dlp can report an error after the video itself is
             // safely on disk (a subtitle or cover failed), and can report success for a broken file.
-            if !text, failure == nil || (job.output != nil && failure != .convert) {
+            if failure == nil || (job.output != nil && failure != .convert) {
                 switch await validate(job, existed: existed) {
                 case .ok:
                     if failure == nil {
@@ -990,39 +975,6 @@ extension AppModel {
             job.ffDone = true
             await finish(job, note: nil)
         }
-    }
-
-    /// The text of a video that was asked for without the video: the files yt-dlp left in the work folder become subtitles
-    /// or a transcript in the downloads folder. Nothing that is already there is replaced. → an error's text, or nil.
-    private func takeText(_ job: Job) -> String? {
-        guard let work = job.workDir else { return nil }
-        let fm = FileManager.default, dir = (job.outDir ?? outputDir) + (job.folder.map { "/" + $0 } ?? "")
-        let ext = (job.opts.textFormat ?? .srt).rawValue
-        var made: [String] = []
-        for n in ((try? fm.contentsOfDirectory(atPath: work)) ?? []).filter({ $0.hasSuffix(".srt") }).sorted() {
-            guard var text = try? String(contentsOfFile: work + "/" + n, encoding: .utf8) else { continue }
-            if let r = job.range { text = clipSubtitles(text, from: r.0, to: r.1) ?? "" }
-            if ext == "txt" { text = transcript(text) ?? "" }
-            if text.trimmed.isEmpty { continue }
-            // ("en-orig" is English; "iw" is Hebrew's old code)
-            var name = (n as NSString).deletingPathExtension, lang = ""
-            if let r = name.range(of: #"\.[A-Za-z]{2,3}(-[A-Za-z0-9_-]+)?$"#, options: .regularExpression) {
-                lang = name[r].replacingOccurrences(of: "-orig", with: "").replacingOccurrences(of: #"^\.iw\b"#, with: ".he", options: .regularExpression)
-                name.removeSubrange(r)
-            }
-            var i = 1
-            while true {
-                let to = "\(dir)/\(name)\(i > 1 ? " (\(i))" : "")\(lang).\(ext)"
-                let there = fm.fileExists(atPath: to)
-                if there, (try? String(contentsOfFile: to, encoding: .utf8)) != text { i += 1; continue }      // another text by that name
-                job.alreadyExisted = there
-                do { try text.write(toFile: to, atomically: true, encoding: .utf8) } catch { job.needsFolder = true; return folderMessage(dir) }
-                made.append(to)
-                break
-            }
-        }
-        job.output = made.first
-        return made.isEmpty ? L("אין כתוביות לסרטון הזה", "This video has no subtitles") : nil
     }
 
     private enum FFResult { case made(String), cancelled, failed(String) }

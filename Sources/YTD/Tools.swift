@@ -441,13 +441,29 @@ func videoKey(_ link: String) -> String {
 
 /// Every link in a text, in order, each video once. A text with one link gives what `normalizeLink` gives.
 func linksIn(_ raw: String) -> [String] {
-    // links that were pasted one right after the other, or with only a comma between them
-    let text = raw.replacingOccurrences(of: #"[,;|](?=https?://)"#, with: " ", options: .regularExpression)
+    // the same text twice in a row, whatever it ends with ("…/https://…")
+    let text = raw.trimmed.replacingOccurrences(of: #"^(https?://\S+?)(?:\s*\1)+$"#, with: "$1", options: .regularExpression)
+        // links that were pasted one right after the other, or with only a comma between them
+        .replacingOccurrences(of: #"[,;|](?=https?://)"#, with: " ", options: .regularExpression)
         .replacingOccurrences(of: #"([A-Za-z0-9_-])(?=https?://)"#, with: "$1 ", options: .regularExpression)
     let re = try! NSRegularExpression(pattern: #"https?://[^\s<>"']+|(?<!\S)(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/[^\s<>"']+"#)
     let found = re.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { normalizeLink(String(text[Range($0.range, in: text)!])) }
     var seen = Set<String>()
     return (found.isEmpty ? [normalizeLink(text)] : found).compactMap { $0 }.filter { seen.insert(videoKey($0)).inserted }
+}
+
+/// The link field went from `before` to `after`: was the link that is already there pasted into it again (after it, before it or
+/// in the middle of it)? → what was pasted, which is all the field should hold; nil = something else was typed or pasted.
+func pastedAgain(_ before: String, _ after: String) -> String? {
+    let b = Array(before), a = Array(after), n = a.count - b.count, keys = linksIn(before).map(videoKey)
+    guard n > 0, !keys.isEmpty else { return nil }
+    for k in 0...b.count {
+        if k > 0, a[k - 1] != b[k - 1] { return nil }
+        guard a[(k + n)...].elementsEqual(b[k...]) else { continue }
+        let pasted = String(a[k..<(k + n)]).trimmed
+        if pasted == before.trimmed || (pasted.split(whereSeparator: \.isWhitespace).allSatisfy { looksLikeURL(String($0)) } && linksIn(pasted).map(videoKey) == keys) { return pasted }
+    }
+    return nil
 }
 
 // MARK: - Searching the list

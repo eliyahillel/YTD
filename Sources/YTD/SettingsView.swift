@@ -78,6 +78,9 @@ struct SettingsView: View {
                 }
                 Toggle(L("הטמע פרטים ותמונת עטיפה בתוך הקובץ", "Embed details and cover art in the file"), isOn: $m.embedMeta)
             }
+            Section(L("הדבקה", "Pasting")) {
+                Toggle(L("הדבק לבד קישור שהועתק, כשחוזרים ל-YTD", "Paste a copied link by itself when you come back to YTD"), isOn: $m.autoPaste)
+            }
             Section {
                 Toggle(L("פתיחת YTD מכל תוכנה, עם הקישור שהועתק", "Open YTD from any program, with the copied link"), isOn: $m.shortcutOn)
                 if m.shortcutOn {

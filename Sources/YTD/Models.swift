@@ -4,8 +4,13 @@ import Foundation
 
 // MARK: - Download options
 
-/// `subs`: only the text, as a subtitle file or a clean transcript.
-enum MediaKind: String, Codable { case video, audio, subs }
+enum MediaKind: String, Codable {
+    case video, audio
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = MediaKind(rawValue: raw) ?? .video
+    }
+}
 
 enum VideoCodec: String, CaseIterable, Codable {
     case h264, vp9, av1
@@ -43,11 +48,6 @@ enum AudioFormat: String, CaseIterable, Codable {
     }
 }
 
-enum TextFormat: String, CaseIterable, Codable {
-    case srt, txt
-    var title: String { self == .txt ? L("תמלול (TXT)", "Transcript (TXT)") : L("כתוביות (SRT)", "Subtitles (SRT)") }
-}
-
 func heightLabel(_ h: Int) -> String {
     switch h {
     case 2160...: return "\(h)p · 4K"
@@ -70,7 +70,6 @@ struct DownloadOptions: Codable {
     var embed = true            // write title/channel/date and the cover image into the file
     var autoSubs: Bool?         // nil/true: also YouTube's automatic subtitles; false: only the creator's
     var subLangs: [String]?     // the exact subtitle tracks this video has for Hebrew and English (nil: not known yet)
-    var textFormat: TextFormat? // only the text: as subtitles (nil/.srt) or as a transcript
     var audioLang: String?      // nil: the language the video was made in
     var extra: [String]?        // advanced: more yt-dlp parameters
     var ffmpeg: FFStep?         // advanced: ffmpeg processing after the download
@@ -164,9 +163,6 @@ struct DownloadOptions: Codable {
     /// `isLive`: a recording is never converted, so nothing is said about it.
     func summary(isLive: Bool = false) -> String {
         var parts: [String] = []
-        if kind == .subs {
-            return ([(textFormat ?? .srt).title] + (subLangs?.count == 1 ? [languageName(subLangs![0])] : [])).joined(separator: " · ")
-        }
         if kind == .audio {
             parts.append(audioFormat.rawValue.uppercased())
         } else {
@@ -192,11 +188,6 @@ struct DownloadOptions: Codable {
         let vt = "-b:v 40M"
         #endif
         var a: [String]
-        if kind == .subs {
-            // only the text. An error counts here (no --ignore-errors): there is nothing else to save
-            let langs = subLangs.flatMap { $0.isEmpty ? nil : $0.joined(separator: ",") } ?? "he,iw,en,en-(?!orig).*"
-            return ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", langs + ",-live_chat", "--convert-subs", "srt", "--sleep-subtitles", "1"]
-        }
         // "lang" in the sorting: the language the video was made in comes before the file type, or a dubbed AAC would win
         // over the original Opus. A language that was picked is asked for by name.
         let lang = audioLang.map { "[language=\($0)]" }
@@ -277,7 +268,6 @@ struct VideoInfo {
     var manualSubs: [String]?   // language codes of the creator's subtitles (nil: details not loaded)
     var automaticSubs: [String] = []
     var audioLangs: [String] = []       // the languages it can be heard in, the original first (empty: only one)
-    var subChoices: [SubtitleChoice]?   // for a download of the text alone (nil: details not loaded)
     var idIsFileName = false    // a direct link to a file: its "id" is only the file's name, not the site's own number
 
     /// The tracks to ask for: one for Hebrew and one for English, the creator's own before YouTube's automatic one.
@@ -336,7 +326,6 @@ struct VideoInfo {
         manualSubs = (json["subtitles"] as? [String: Any]).map { $0.keys.sorted() } ?? []
         automaticSubs = (json["automatic_captions"] as? [String: Any]).map { $0.keys.sorted() } ?? []
         audioLangs = audioLanguages(formats)
-        subChoices = subtitleChoices(manual: manualSubs ?? [], automatic: automaticSubs, language: json["language"] as? String)
     }
 
     /// A link whose details haven't been read yet, or (`file`) a file that is already on this Mac.
@@ -453,37 +442,6 @@ func audioLanguages(_ formats: [[String: Any]]) -> [String] {
     return others.isEmpty ? [] : [list[0]] + others
 }
 
-struct SubtitleChoice: Hashable { let code: String; let auto: Bool }
-
-/// The subtitles to choose from when only the text is wanted, the best first: in the video's own language, then the
-/// creator's others (Hebrew and English first), then YouTube's automatic Hebrew and English.
-func subtitleChoices(manual: [String], automatic: [String], language: String?) -> [SubtitleChoice] {
-    let own = manual.filter { $0 != "live_chat" }, orig = automatic.first { $0.hasSuffix("-orig") }, spoken = langBase(language ?? orig)
-    var list: [SubtitleChoice] = []
-    func add(_ code: String?, _ auto: Bool) {
-        guard let code, !list.contains(where: { $0.code == code || (auto && langBase($0.code) == langBase(code)) }) else { return }
-        list.append(SubtitleChoice(code: code, auto: auto))
-    }
-    if !spoken.isEmpty {
-        add(own.first { $0 == language } ?? own.first { langBase($0) == spoken }, false)
-        if list.isEmpty { add(orig ?? automatic.first { langBase($0) == spoken }, true) }
-    }
-    for l in pickSubtitleTracks(manual: own, automatic: []) + own { add(l, false) }
-    for l in pickSubtitleTracks(manual: [], automatic: automatic) { add(l, true) }
-    return list
-}
-
-/// From the advanced parameters, only those about the connection: the rest is about a picture and a sound that a download
-/// of the text alone doesn't have.
-func networkArgs(_ extra: [String]) -> [String] {
-    let alone = ["-4", "-6", "--force-ipv4", "--force-ipv6", "--no-check-certificates", "--legacy-server-connect"]
-    let valued = ["-r", "--limit-rate", "--proxy", "--geo-verification-proxy", "--xff", "--extractor-args", "--socket-timeout", "--retries", "--referer", "--add-headers", "--add-header",
-                  "--user-agent", "--impersonate", "--source-address", "--sleep-requests", "-u", "--username", "-p", "--password", "--video-password"]
-    return extra.enumerated().filter { i, a in
-        alone.contains(a) || valued.contains(a) || (i > 0 && valued.contains(extra[i - 1])) || valued.contains { $0.hasPrefix("--") && a.hasPrefix($0 + "=") }
-    }.map(\.element)
-}
-
 /// An SRT file's cues. They are found by their timing line, since YouTube's automatic subtitles have blank-looking lines
 /// inside a cue.
 private func srtCues(_ srt: String) -> [(a: Double, b: Double, text: [String])] {
@@ -505,41 +463,6 @@ private func srtCues(_ srt: String) -> [(a: Double, b: Double, text: [String])] 
         }
     }
     return cues
-}
-
-/// One line as people read it: no formatting tags, "[music]" or notes of a song.
-private func spokenLine(_ line: String) -> String {
-    var l = line.replacingOccurrences(of: #"<[^>]*>|\{\\[^}]*\}"#, with: "", options: .regularExpression)
-    // "&amp;" last: "&amp;lt;" is the text "&lt;"
-    for (e, c) in [("lt", "<"), ("gt", ">"), ("quot", "\""), ("#39", "'"), ("nbsp", " "), ("lrm", ""), ("rlm", ""), ("amp", "&")] { l = l.replacingOccurrences(of: "&\(e);", with: c) }
-    for (p, c) in [(#"\[[^\]]*\]|[♪♫]"#, " "), (#"^\s*\([^)]*\)\s*$"#, ""), (#"\s+"#, " ")] { l = l.replacingOccurrences(of: p, with: c, options: .regularExpression) }
-    return l.trimmed
-}
-
-/// Subtitles as running text: no times, no line that YouTube's rolling captions show twice, a paragraph where the speaker
-/// pauses or a long one ends a sentence, a new line where the speaker changes. nil = nobody speaks.
-func transcript(_ srt: String) -> String? {
-    var paragraphs: [String] = [], cur = ""
-    var prev: (b: Double, lines: [String])?
-    func close() {
-        let p = cur.components(separatedBy: "\n").map(\.trimmed).filter { !$0.isEmpty }.joined(separator: "\n")
-        if !p.isEmpty { paragraphs.append(p) }
-        cur = ""
-    }
-    for c in srtCues(srt) {
-        let lines = c.text.map(spokenLine).filter { !$0.isEmpty }
-        if lines.isEmpty { continue }
-        let fresh = prev.map { p in c.a <= p.b + 0.1 ? lines.filter { !p.lines.contains($0) } : lines } ?? lines
-        if let p = prev, c.a - p.b >= 3 { close() }
-        for l in fresh {
-            let n = cur.utf16.count
-            if n >= 900 || (n >= 400 && cur.range(of: #"[.!?…׃]["'”״)]*$"#, options: .regularExpression) != nil) { close() }
-            cur += (l.range(of: #"^[-–—]\s"#, options: .regularExpression) != nil ? "\n" : " ") + l.replacingOccurrences(of: #"\s*>{2,}\s*"#, with: "\n", options: .regularExpression)
-        }
-        prev = (max(prev?.b ?? 0, c.b), lines)
-    }
-    close()
-    return paragraphs.isEmpty ? nil : paragraphs.joined(separator: "\n\n") + "\n"
 }
 
 /// Subtitles for a clip: only the lines between `from` and `to` (seconds in the whole video), counted from the clip's
@@ -605,7 +528,6 @@ struct HistoryItem: Codable {
     var output: String?
     var date: Date
     var audio: Bool
-    var text: Bool?                 // only the subtitles or a transcript
     var source: String?             // a file on this Mac that was worked on, instead of a download
     var pending: PendingSpec?       // nil = finished
 }
@@ -693,7 +615,6 @@ final class Job: ObservableObject, Identifiable {
     var cancelledByUser = false
     var sawProgress = false
     var fix = Remedies()
-    var workDir: String?         // only the text is wanted: a folder of its own until the text is ready
     var basePath: String?
     var lastPP: String?
     var stalled = false
@@ -731,7 +652,7 @@ final class Job: ObservableObject, Identifiable {
         fix.extractStep = full.clientStep
         opts.maxH264 = full.maxH264
         opts.videoMax = full.maxHeight
-        opts.subLangs = opts.kind == .subs ? (full.subChoices ?? []).prefix(1).map(\.code) : full.subtitleTracks(auto: opts.autoSubs != false)
+        opts.subLangs = full.subtitleTracks(auto: opts.autoSubs != false)
     }
 
     /// A download restored from the saved list: finished, or unfinished and ready to continue.
@@ -761,7 +682,7 @@ final class Job: ObservableObject, Identifiable {
                 detail = L("ההקלטה נשמרה", "Recording saved")
             }
         } else {
-            opts = DownloadOptions(kind: h.text == true ? .subs : h.audio ? .audio : .video, maxHeight: 0, codec: .h264, audioFormat: .mp3,
+            opts = DownloadOptions(kind: h.audio ? .audio : .video, maxHeight: 0, codec: .h264, audioFormat: .mp3,
                                    subs: false, thumb: false, infoFile: false, maxH264: 100_000, videoMax: nil)
             range = nil
             savedSubtitle = h.subtitle
@@ -783,7 +704,7 @@ final class Job: ObservableObject, Identifiable {
         return HistoryItem(videoID: info.id, url: info.url, title: info.title, uploader: info.uploader,
                            thumbnail: info.thumbnail?.absoluteString, subtitle: subtitle, detail: detail,
                            output: output, date: date, audio: opts.kind == .audio,
-                           text: opts.kind == .subs ? true : nil, source: source, pending: pending)
+                           source: source, pending: pending)
     }
 
     /// Unfinished work worth offering again after a relaunch (not what the user cancelled on purpose).

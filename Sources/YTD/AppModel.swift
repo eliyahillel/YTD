@@ -92,7 +92,21 @@ final class AppModel: ObservableObject {
     // input
     @Published var url = "" {
         didSet {
-            guard url.trimmed != oldValue.trimmed else { return }
+            guard !settling, url.trimmed != oldValue.trimmed else { return }
+            // the link that is already here was pasted again: it stays once
+            if let once = pastedAgain(oldValue, url) {
+                if oldValue == autoFilled { askAboutAutoPaste() }
+                let twice = url, same = once == oldValue.trimmed
+                // (not at once: SwiftUI wouldn't redraw a field whose text came back to what it was)
+                DispatchQueue.main.async { [self] in
+                    guard url == twice else { return }
+                    settling = same                  // the same text: what was read about it stays
+                    url = once
+                    settling = false
+                }
+                return
+            }
+            if url != autoFilled { autoFilled = nil }
             // a pasted yt-dlp command: its parameters go to Advanced, its link stays here
             if let first = shellSplit(url).first, isYtdlpName(first) {
                 let c = splitCommand(url)
@@ -109,13 +123,19 @@ final class AppModel: ObservableObject {
             scheduleFetch()
         }
     }
+    private var settling = false
+    /// The text YTD put in the field by itself, for as long as it is there.
+    private var autoFilled: String?
+    /// Links that were copied fill in by themselves (Settings › Pasting).
+    @Published var autoPaste = true { didSet { save("autoPaste", autoPaste); if !autoPaste { autoPasteQuestion = false } } }
+    /// "Keep it" was answered: never asked again.
+    private var autoPasteKept = false
+    /// The user pasted a link that YTD had already filled in: do they want it to?
+    @Published var autoPasteQuestion = false
     @Published var info: VideoInfo?
     @Published var fetching = false
     @Published var fetchError: String?
-    @Published var kind: MediaKind { didSet { save("kind", kind.rawValue); if kind != .video { singleKind = kind } } }
-    /// What the one pill is about (it stays so while it splits in two).
-    var singleKind = MediaKind.audio
-    @Published var textFormat = TextFormat.srt { didSet { save("textFormat", textFormat.rawValue) } }
+    @Published var kind: MediaKind { didSet { save("kind", kind.rawValue) } }
     @Published var maxHeight: Int { didSet { save("maxHeight", maxHeight) } }
     @Published var codec: VideoCodec { didSet { save("codec", codec.rawValue) } }
     @Published var audioFormat: AudioFormat { didSet { save("audioFormat", audioFormat.rawValue) } }
@@ -208,8 +228,6 @@ final class AppModel: ObservableObject {
     @Published var showPicker = false
     /// The language to hear the video in; nil = the original.
     @Published var audioLang: String?
-    /// The subtitles to take when only the text is wanted; nil = the best (`subChoices.first`).
-    @Published var subLang: String?
     /// Files on this Mac to work on, instead of a link.
     @Published var files: [LocalFile] = []
     @Published var chosenFileRecipe = "mp4" { didSet { save("fileRecipe", chosenFileRecipe) } }
@@ -320,10 +338,10 @@ final class AppModel: ObservableObject {
         ffKeep = d.object(forKey: "ffKeep") as? Bool ?? true
         ffSize = d.string(forKey: "ffSize") ?? "25"
         chosenFileRecipe = d.string(forKey: "fileRecipe") ?? "mp4"
-        textFormat = TextFormat(rawValue: d.string(forKey: "textFormat") ?? "") ?? .srt
-        if kind != .video { singleKind = kind }
         if let s = d.array(forKey: "shortcut") as? [Int], s.count == 2 { shortcut = Shortcut(keyCode: s[0], modifiers: s[1]) }
         shortcutOn = d.bool(forKey: "shortcutOn")
+        autoPaste = d.object(forKey: "autoPaste") as? Bool ?? true
+        autoPasteKept = d.bool(forKey: "autoPasteKept")
         ytdlpHistory = d.data(forKey: "ytdlpHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         ffHistory = d.data(forKey: "ffHistory").flatMap { try? JSONDecoder().decode([SavedCommand].self, from: $0) } ?? []
         if let t = d.object(forKey: "lastFailure") as? Double { lastFailure = Date(timeIntervalSince1970: t) }
@@ -346,15 +364,13 @@ final class AppModel: ObservableObject {
     }
 
     var currentOptions: DownloadOptions {
-        let text = kind == .subs
         var o = DownloadOptions(kind: kind, maxHeight: maxHeight, codec: codec, audioFormat: audioFormat,
-                                subs: wantSubs && !text, thumb: wantThumb && !text, infoFile: wantInfo && !text,
+                                subs: wantSubs, thumb: wantThumb, infoFile: wantInfo,
                                 maxH264: info?.maxH264 ?? 1080, videoMax: info?.maxHeight)
         o.embed = embedMeta
-        o.textFormat = textFormat
-        o.audioLang = text ? nil : audioLang
-        o.subLangs = text ? info.map { i in (subLang ?? i.subChoices?.first?.code).map { [$0] } ?? [] } : info?.subtitleTracks(auto: true)
-        let x = text ? networkArgs(ytdlpExtra.args) : ytdlpExtra.args
+        o.audioLang = audioLang
+        o.subLangs = info?.subtitleTracks(auto: true)
+        let x = ytdlpExtra.args
         o.extra = x.isEmpty ? nil : x
         o.ffmpeg = ffStep
         return o
@@ -367,8 +383,6 @@ final class AppModel: ObservableObject {
         o.extra = x.isEmpty ? nil : x
         return o
     }
-    /// Only the text is wanted, and this video has none.
-    var noText: Bool { kind == .subs && !downloadsPlaylist && info.map { $0.isLive || ($0.subChoices ?? []).isEmpty } ?? false }
 
     // MARK: advanced
 
@@ -380,7 +394,7 @@ final class AppModel: ObservableObject {
         return r
     }
 
-    var ffStep: FFStep? { kind == .subs ? nil : step(ffRecipe, kind, audioFormat, keep: ffKeep) }
+    var ffStep: FFStep? { step(ffRecipe, kind, audioFormat, keep: ffKeep) }
 
     func step(_ recipe: String, _ kind: MediaKind, _ audioFormat: AudioFormat, keep: Bool) -> FFStep? {
         if recipe == "custom" {
@@ -529,7 +543,7 @@ final class AppModel: ObservableObject {
     /// Enter works as soon as there's a link: if info is still loading, the download starts when it arrives.
     var canDownload: Bool {
         if !files.isEmpty { return missing.isEmpty && files.allSatisfy { fileStep($0) != nil } }
-        if noText || (downloadsPlaylist && chosen.isEmpty) { return false }
+        if downloadsPlaylist && chosen.isEmpty { return false }
         return missing.isEmpty && rangesValid && fetchError == nil
             && (info != nil || fetching || several || downloadsPlaylist || (link == nil && !url.trimmed.isEmpty))
     }
@@ -551,6 +565,7 @@ final class AppModel: ObservableObject {
         checkTools()
         if let arg = CommandLine.arguments.dropFirst().first(where: looksLikeURL) { url = arg }
         checkClipboard()
+        watchPasting()
         startBridge()
         applyShortcut()
         refreshResolvePlugin()
@@ -621,10 +636,25 @@ final class AppModel: ObservableObject {
         }
         if let v = env["YTD_ADVTEXT"] { advText = v }
         if let v = env["YTD_URLTEXT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared?.url = v } }
+        if let v = env["YTD_AUTOPASTED"] {      // as if this had been filled in from the clipboard, and then pasted by hand (YTD_PASTEAT: where in the text)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared?.fillIn(v) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                guard let m = AppModel.shared, let w = NSApp.windows.first(where: { $0.isVisible && $0.frame.height > 200 }) else { return }
+                func field(_ v: NSView?) -> NSTextField? { (v as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? v?.subviews.lazy.compactMap(field).first }
+                guard let f = field(w.contentView), w.makeFirstResponder(f), let editor = f.currentEditor() as? NSTextView else { return }
+                let hadInfo = m.info != nil
+                editor.insertText(v, replacementRange: NSRange(location: env["YTD_PASTEAT"].flatMap { Int($0) } ?? (v as NSString).length, length: 0))
+                let during = editor.string
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    let t = "PASTED|during=\(during)|field=\(f.currentEditor()?.string ?? f.stringValue)|url=\(m.url)|asks=\(m.autoPasteQuestion)|info=\(hadInfo)→\(m.info != nil)\n"
+                    FileHandle.standardError.write(t.data(using: .utf8)!)
+                    if let a = env["YTD_ANSWER"] { m.answerAutoPaste(keep: a == "keep") }
+                }
+            }
+        }
         if let v = env["YTD_ADVVALUES"], let d = try? JSONSerialization.jsonObject(with: Data(v.utf8)) as? [String: String] { advValues = d }
         if let v = env["YTD_FF"] { ffRecipe = v }
         if let v = env["YTD_FFSIZE"] { ffSize = v }
-        if let v = env["YTD_TEXT"].flatMap(TextFormat.init(rawValue:)) { textFormat = v }
         if let v = env["YTD_FILERECIPE"] { chosenFileRecipe = v }
         if let v = env["YTD_FILES"] { addFiles(v.split(separator: "|").map(String.init)) }
         if env["YTD_SHORTCUTON"] != nil { shortcutOn = true }
@@ -770,7 +800,6 @@ final class AppModel: ObservableObject {
                     m.choose(Set(pl.entries.enumerated().filter { want.contains($0.offset + 1) }.map(\.element.url)))
                 }
                 if let v = env["YTD_AUDIOLANG"] { m.audioLang = v }
-                if let v = env["YTD_SUBLANG"] { m.subLang = v }
                 if let n = env["YTD_CHAPTERS"].flatMap({ Int($0) }), let cs = m.info?.chapters {
                     m.useRanges = true
                     m.ranges = [TimeRange()]
@@ -798,7 +827,38 @@ final class AppModel: ObservableObject {
         guard pb.changeCount != lastPasteboardChange else { return }
         lastPasteboardChange = pb.changeCount
         guard let s = pb.string(forType: .string)?.trimmed, !s.isEmpty, s.split(whereSeparator: \.isWhitespace).allSatisfy({ looksLikeURL(String($0)) }) else { return }
-        if url.trimmed.isEmpty, files.isEmpty { url = s }
+        if autoPaste, url.trimmed.isEmpty, files.isEmpty { fillIn(s) }
+    }
+
+    private func fillIn(_ s: String) {
+        url = s
+        autoFilled = url
+    }
+
+    private func askAboutAutoPaste() {
+        if autoPaste, !autoPasteKept { autoPasteQuestion = true }
+    }
+
+    func answerAutoPaste(keep: Bool) {
+        if keep { autoPasteKept = true; save("autoPasteKept", true) } else { autoPaste = false }
+        autoPasteQuestion = false
+    }
+
+    /// ⌘V in the link field with the link YTD filled in. Pasting over the selected text changes nothing in the field, so only
+    /// the key tells.
+    private func watchPasting() {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            MainActor.assumeIsolated {
+                // (with a Hebrew keyboard the key may say "ה")
+                guard e.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                      let c = e.charactersIgnoringModifiers?.lowercased(), c == "v" || c == "ה",
+                      let m = AppModel.shared, let filled = m.autoFilled, m.url == filled,
+                      (e.window?.firstResponder as? NSTextView)?.string == filled,
+                      let s = NSPasteboard.general.string(forType: .string) else { return }
+                if linksIn(s).map(videoKey) == linksIn(filled).map(videoKey) { m.askAboutAutoPaste() }
+            }
+            return e
+        }
     }
 
     func pasteFromClipboard() {
@@ -1296,7 +1356,6 @@ final class AppModel: ObservableObject {
         wholePlaylist = false
         skipped = []
         audioLang = nil
-        subLang = nil
         guard !several, let u = link else {
             fetching = false
             return      // not a link (yet): say so only if Download is pressed

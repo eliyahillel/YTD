@@ -23,6 +23,12 @@
       ]
     },
     {
+      "why": "Only Windows has a portable build (scripts/portable.mjs), for a computer whose drive C must stay untouched",
+      "win": [
+        "The portable version can't install the panel: DaVinci loads it only from drive C"
+      ]
+    },
+    {
       "why": "A Mac app has to sit in Applications to update itself",
       "mac": [
         "Move YTD to the Applications folder",

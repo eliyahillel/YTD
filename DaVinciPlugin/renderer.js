@@ -375,6 +375,10 @@
         partFromLink(t);
     }
     api.onClipboard(offerLink);
+    $('url').addEventListener('paste', (e) => {      // the link that is already here stays once
+        const t = e.clipboardData.getData('text').trim();
+        if (t && t === $('url').value.trim()) e.preventDefault();
+    });
     $('url').addEventListener('paste', () => setTimeout(() => partFromLink($('url').value.trim()), 0));
     $('url').addEventListener('input', () => showError(''));
 

@@ -9,7 +9,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
-const { SUPPORT, appLanguage, ffmpegPath, launchYTD, samePath, isRoot, safeFolder } = require('./platform.js');
+const { SUPPORT, appLanguage, autoPaste, ffmpegPath, launchYTD, samePath, isRoot, safeFolder } = require('./platform.js');
 const WorkflowIntegration = require('./WorkflowIntegration.node');
 const { suggestFolders } = require('./suggest.js');
 const { tcToFrames, prettyDate, srtTime, parseSrt, indexKey, legacyKey, keyFields, clipFrames, ratesFit, subtitleFiles } = require('./helpers.js');
@@ -750,7 +750,7 @@ async function freshLink() {
     const t = (await clipboard.readText()).trim();             // newer versions of Electron answer later, older ones at once
     if (!looksLikeLink(t) || t === lastClipboard) return null;
     lastClipboard = t;
-    return t;
+    return autoPaste() ? t : null;
 }
 
 function createWindow() {

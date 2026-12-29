@@ -24,7 +24,6 @@ func sharedAnswer(_ fn: String, _ x: Any) -> Any? {
         o.embed = d["embed"] as? Bool ?? true
         o.autoSubs = d["autoSubs"] as? Bool
         o.subLangs = d["subTracks"] as? [String]
-        o.textFormat = (d["textFormat"] as? String).flatMap(TextFormat.init(rawValue:))
         o.audioLang = d["audioLang"] as? String
         if let t = d["extra"] as? String { o.extra = parseYtdlpArgs(t).args }
         return o
@@ -44,12 +43,10 @@ func sharedAnswer(_ fn: String, _ x: Any) -> Any? {
     case "normalizeLink": return or(normalizeLink(s))
     case "isYouTubeHost": return isYouTubeHost(s)
     case "linksIn": return linksIn(s)
+    case "pastedAgain": return or(pastedAgain(l[0] as! String, l[1] as! String))
     case "matchesSearch": return matchesSearch(l[0] as! String, l[1] as! String)
     case "languageName": return languageName(str("code"))
-    case "transcript": return or(transcript(s))
     case "audioLanguages": return audioLanguages(l as? [[String: Any]] ?? [])
-    case "subtitleChoices": return subtitleChoices(manual: strings("manual"), automatic: strings("automatic"), language: d["language"] as? String).map { ["code": $0.code, "auto": $0.auto] as [String: Any] }
-    case "networkArgs": return networkArgs(parseYtdlpArgs(s).args)
     case "forOneVideo": let r = forOneVideo(parseYtdlpArgs(s).args); return ["lasting": r.lasting, "once": r.once]
     case "withoutFixedName": return withoutFixedName(parseYtdlpArgs(s).args)
     case "withNameSuffix": return withNameSuffix(parseYtdlpArgs(l[0] as! String).args, l[1] as! String)

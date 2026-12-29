@@ -19,6 +19,12 @@ function appLanguage() {
     try { return execFileSync('/usr/bin/defaults', ['read', 'local.ytdownloader', 'language']).toString().trim(); } catch { return 'system'; }
 }
 
+/// Whether a copied link may fill in by itself (YTD's setting, on unless it was switched off).
+function autoPaste() {
+    if (isWin || TEST) return readJSON('settings.json').autoPaste !== false;
+    try { return execFileSync('/usr/bin/defaults', ['read', 'local.ytdownloader', 'autoPaste'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() !== '0'; } catch { return true; }
+}
+
 // ---------- which YTD ----------
 
 /// Windows: the copy of YTD that ran last says where it is; otherwise the place the installer uses.
@@ -77,4 +83,4 @@ function safeFolder(name, win = isWin) {
     return t || 'Project';
 }
 
-module.exports = { isWin, SUPPORT, appLanguage, ffmpegPath, launchYTD, samePath, isRoot, safeFolder };
+module.exports = { isWin, SUPPORT, appLanguage, autoPaste, ffmpegPath, launchYTD, samePath, isRoot, safeFolder };
